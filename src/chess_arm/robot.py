@@ -457,12 +457,12 @@ class CyberwaveRobotBackend:
         )
         if env_id:
             self.environment_id = env_id
+            if self.runtime_mode in ("simulation", "sim", "mujoco"):
+                self._ensure_simulation_active(env_id)
             try:
                 self._client.affect(self.runtime_mode, environment_id=env_id)
             except TypeError:
                 self._client.affect(self.runtime_mode)
-            if self.runtime_mode in ("simulation", "sim", "mujoco"):
-                self._ensure_simulation_active(env_id)
         else:
             self._client.affect(self.runtime_mode)
         if self.camera_twin_id:
@@ -574,9 +574,12 @@ class CyberwaveRobotBackend:
             except Exception:
                 active = None
         if active is None:
-            sim = simulations.start(env_id, backend="mujoco", duration=300)
+            sim = simulations.start(env_id, backend="mujoco", duration=600)
             if hasattr(sim, "wait_until_active"):
-                sim.wait_until_active()
+                try:
+                    sim.wait_until_active(timeout=240)
+                except TypeError:
+                    sim.wait_until_active()
             time.sleep(3.0)
 
     def _stop_simulation(self) -> None:
