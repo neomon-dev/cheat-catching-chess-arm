@@ -269,10 +269,21 @@ class SquareReach:
         return self.grasp_ok and self.transit_ok
 
 
-def _attempt(x_mm: float, y_mm: float, z_mm: float, limits: JointLimits) -> str:
-    """Empty string when the point is commandable, otherwise the reason."""
+def _attempt(
+    x_mm: float,
+    y_mm: float,
+    z_mm: float,
+    limits: JointLimits,
+    geometry: BoardGeometry | None = None,
+) -> str:
+    """Empty string when the point is commandable, otherwise the reason.
+
+    ``(x, y, z)`` is a world point; ``geometry`` carries the arm pose that
+    maps it into the arm's base frame (identity when omitted).
+    """
     try:
-        solve_ik_checked(x_mm, y_mm, z_mm, limits)
+        target = (x_mm, y_mm, z_mm) if geometry is None else geometry.arm_ik_target_mm(x_mm, y_mm, z_mm)
+        solve_ik_checked(*target, limits)
     except UnreachableError as exc:
         return str(exc)
     except JointLimitError as exc:
@@ -290,8 +301,8 @@ def workspace_report(
     for square in geometry.squares():
         gx, gy, gz = geometry.grasp_mm(square)
         tx, ty, tz = geometry.transit_mm(square)
-        grasp_reason = _attempt(gx, gy, gz, window)
-        transit_reason = _attempt(tx, ty, tz, window)
+        grasp_reason = _attempt(gx, gy, gz, window, geometry)
+        transit_reason = _attempt(tx, ty, tz, window, geometry)
         reason = ""
         if grasp_reason:
             reason = f"grasp: {grasp_reason}"

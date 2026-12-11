@@ -5,8 +5,15 @@ Squares run ``a1`` .. ``h8``. The default matches the MuJoCo scene:
 * 200×200 mm board, 25 mm squares
 * rank 1 is nearest the arm; ranks increase along world ``-y``
 * files ``a`` → ``h`` increase along world ``+x``
-* the near edge is 80 mm in front of the pan axis at
-  ``(20.8, -23.1)`` mm
+* the board layout is anchored on ``(pan_axis_x_mm, pan_axis_y_mm)`` =
+  ``(20.8, -23.1)`` mm with the near edge 80 mm in front of it. That anchor
+  is the pan axis of an arm standing at the world origin with yaw 0.
+
+The arm itself can stand anywhere: ``arm_x_mm``, ``arm_y_mm`` and
+``arm_yaw_deg`` are the SO-101 base pose in the world frame. Everything
+else in this module (squares, trays, planner poses, vision) stays in world
+millimetres; :meth:`BoardGeometry.world_to_arm` turns a world point into the
+arm's own base frame just before inverse kinematics.
 
 Square centres are the same numbers as ``scene_config.json``
 (``a1`` at ``(-66.7, -115.6)`` mm, ``h8`` at ``(108.3, -290.6)`` mm).
@@ -18,6 +25,8 @@ import math
 from dataclasses import dataclass
 
 FILES = "abcdefgh"
+# Shoulder-pan axis in the SO-101 base frame (catalog chain, mm).
+PAN_AXIS_LOCAL_MM = (20.8, -23.1)
 RANKS = "12345678"
 
 
@@ -59,6 +68,16 @@ class BoardGeometry:
     origin_z_mm: float = 0.0
     grasp_z_mm: float = 15.0
     transit_z_mm: float = 55.0
+    # SO-101 base pose in the world frame (the base link origin, mm, degrees
+    # counter-clockwise seen from above). At yaw 0 the arm reaches along
+    # world -y; at yaw +90 it reaches along world +x.
+    arm_x_mm: float = 0.0
+    arm_y_mm: float = 0.0
+    arm_yaw_deg: float = 0.0
+    # Optional explicit tray slots (world x, y in mm). ``None`` keeps the
+    # side-tray grids from :meth:`tray_candidates`.
+    graveyard_slots_mm: tuple[tuple[float, float], ...] | None = None
+    spare_slots_mm: tuple[tuple[float, float], ...] | None = None
 
     def __post_init__(self) -> None:
         if self.pitch_mm <= 0:
@@ -67,6 +86,29 @@ class BoardGeometry:
             raise ValueError("near_edge_mm must be non-negative")
         if self.transit_z_mm < self.grasp_z_mm:
             raise ValueError("transit height must be at or above the grasp height")
+
+    def world_to_arm(self, x_mm: float, y_mm: float) -> tuple[float, float]:
+        """World ``(x, y)`` to the SO-101 base frame (translate, then rotate by ``-yaw``)."""
+        yaw = math.radians(self.arm_yaw_deg)
+        cos, sin = math.cos(yaw), math.sin(yaw)
+        dx, dy = x_mm - self.arm_x_mm, y_mm - self.arm_y_mm
+        return (cos * dx + sin * dy, -sin * dx + cos * dy)
+
+    def arm_to_world(self, x_mm: float, y_mm: float) -> tuple[float, float]:
+        """SO-101 base-frame ``(x, y)`` to world millimetres. Inverse of :meth:`world_to_arm`."""
+        yaw = math.radians(self.arm_yaw_deg)
+        cos, sin = math.cos(yaw), math.sin(yaw)
+        return (self.arm_x_mm + cos * x_mm - sin * y_mm, self.arm_y_mm + sin * x_mm + cos * y_mm)
+
+    def arm_ik_target_mm(self, x_mm: float, y_mm: float, z_mm: float) -> tuple[float, float, float]:
+        """World point as the ``(x, y, z)`` the base-frame IK solves for."""
+        local_x, local_y = self.world_to_arm(x_mm, y_mm)
+        return (local_x, local_y, z_mm)
+
+    @property
+    def pan_axis_world_mm(self) -> tuple[float, float]:
+        """World position of the shoulder-pan axis, which sits ``(20.8, -23.1)`` mm from the base origin."""
+        return self.arm_to_world(PAN_AXIS_LOCAL_MM[0], PAN_AXIS_LOCAL_MM[1])
 
     @property
     def origin_x_mm(self) -> float:
@@ -164,6 +206,9 @@ class BoardGeometry:
 
         ``north`` is past the h-file (``+x``), the capture graveyard.
         ``south`` is past the a-file (``-x``), the spare tray.
+        A scene that lists ``graveyard_slots_mm`` / ``spare_slots_mm`` (the
+        v5 layout, where the arm stands left of the board and the +x tray is
+        out of reach) overrides these default grids.
         Both sit beside the board rather than beyond rank 8, where the
         arm is reaching away from its pan axis. Slots clear a 9 mm piece
         (the scene cylinders are 18 mm across). Kinematics drops any slot
@@ -171,6 +216,9 @@ class BoardGeometry:
         """
         if side not in ("north", "south"):
             raise ValueError("side must be 'north' or 'south'")
+        explicit = self.graveyard_slots_mm if side == "north" else self.spare_slots_mm
+        if explicit is not None:
+            return [(float(x), float(y), self.grasp_z_mm) for x, y in explicit]
         # 33 mm from the playing edge: the walnut rim runs to 117.2 mm from
         # the board centre (17.2 mm past the squares) and the felt starts
         # just beyond it, so the first slot's 21 mm base sits on the felt.
@@ -218,7 +266,20 @@ def geometry_from_scene(scene: dict) -> BoardGeometry:
     # Every one of the 64 squares and the tray slots stays inside the URDF
     # stops at this height (tests/test_kinematics.py checks it).
     surface_z_mm = float(board.get("top_surface_z_m", 0.0)) * 1000.0
+    arm = scene.get("arm_pose_world", {})
+    arm_x, arm_y = (float(v) * 1000.0 for v in arm.get("xyz_m", (0.0, 0.0, 0.0))[:2])
+    trays = scene.get("trays", {})
+
+    def slots(name: str):
+        raw = trays.get(name)
+        return None if raw is None else tuple((float(p[0]), float(p[1])) for p in raw)
+
     return BoardGeometry(
+        arm_x_mm=arm_x,
+        arm_y_mm=arm_y,
+        arm_yaw_deg=float(arm.get("yaw_deg", 0.0)),
+        graveyard_slots_mm=slots("graveyard_slots_mm"),
+        spare_slots_mm=slots("spare_slots_mm"),
         pitch_mm=float(board["square_pitch_mm"]),
         pan_axis_x_mm=float(pan_x) * 1000.0,
         pan_axis_y_mm=float(pan_y) * 1000.0,

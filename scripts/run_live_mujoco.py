@@ -65,7 +65,8 @@ def _pose(arm: dict[str, float], gripper: float) -> dict[str, float]:
 
 def check_motion(backend: CyberwaveRobotBackend, scene: dict) -> int:
     geometry = geometry_from_scene(scene)
-    centre = (
+    # Board centre at transit height, taken through the arm's world pose into its base frame.
+    centre = geometry.arm_ik_target_mm(
         geometry.pan_axis_x_mm,
         geometry.pan_axis_y_mm - geometry.near_edge_mm - geometry.height_mm / 2.0,
         geometry.transit_z_mm,

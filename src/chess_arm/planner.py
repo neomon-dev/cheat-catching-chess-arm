@@ -136,7 +136,7 @@ class TrayState:
             x_mm, y_mm, _z = point
             for height in (geometry.grasp_z_mm, geometry.transit_z_mm):
                 try:
-                    solve_ik_checked(x_mm, y_mm, height, window)
+                    solve_ik_checked(*geometry.arm_ik_target_mm(x_mm, y_mm, height), window)
                 except (UnreachableError, JointLimitError):
                     return False
             return True
@@ -328,7 +328,7 @@ class Planner:
                 x_mm, y_mm, self.geometry.grasp_z_mm
             ) and self.point_is_reachable(x_mm, y_mm, self.geometry.transit_z_mm)
         try:
-            solve_ik_checked(x_mm, y_mm, z_mm, self.limits)
+            solve_ik_checked(*self.geometry.arm_ik_target_mm(x_mm, y_mm, z_mm), self.limits)
         except (UnreachableError, JointLimitError):
             return False
         return True
@@ -373,7 +373,9 @@ class Planner:
         event: str | None = None,
         hold_s: float = 0.0,
     ) -> Pose:
-        arm = solve_ik_checked(x_mm, y_mm, z_mm, self.limits)
+        # Poses stay in world millimetres (the grasp assist and vision use
+        # them); the IK solves in the arm's own base frame.
+        arm = solve_ik_checked(*self.geometry.arm_ik_target_mm(x_mm, y_mm, z_mm), self.limits)
         joints = {**arm, "6": gripper_deg}
         bad = self.limits.violations(joints)
         if bad:

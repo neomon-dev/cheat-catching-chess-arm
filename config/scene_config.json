@@ -1,469 +1,557 @@
 {
- "environment_name": "Cheat-Catching Chess Arm",
- "environment_id": "45151208-ac94-48c0-82a9-cb38895186ed",
- "environment_url": "https://cyberwave.com/mohids-workspace/envs/cheat-catching-chess-arm",
- "workspace_id": "d7e06511-21b7-4e6a-ae67-16f72ac72c38",
- "workspace_name": "Mohid's Workspace",
- "project_id": "c88a17e1-90df-4329-9358-8827b33ac3fa",
- "arm_twin_id": "1017e390-c47d-4e58-9fa6-c77007f33114",
- "arm_asset": "the-robot-studio/so101",
- "arm_pose_world": {
-  "xyz_m": [
-   0,
-   0,
-   0
-  ],
-  "yaw_deg": 0,
-  "fixed_base": true
- },
- "camera_twin_id": "d8b50970-0caa-4c1b-92d7-0dd46994d762",
- "camera_asset": "cyberwave/standard-cam",
- "camera_pose_world": {
-  "xyz_m": [
-   0.0208,
-   -0.2031,
-   0.5
-  ],
-  "rotation": "pitch +90 deg (looking straight down)",
-  "note": "image axes: rank 1 on image-left, files run top->bottom/rotated 90deg vs board; calibrate homography from frame"
- },
- "camera_resolution": {
-  "catalog_px": [
-   1280,
-   720
-  ],
-  "sim_latest_frame_px": [
-   640,
-   360
-  ],
-  "hfov_deg": 58.72,
-  "note": "REST latest-frame from MuJoCo returned 640x360 JPEG"
- },
- "piece_twin_ids": {
-  "e1": {
-   "twin_id": "d94d3a64-104d-469c-a926-8e8c929a4c01",
-   "piece": "white_king"
+  "environment_name": "Cheat-Catching Chess Arm",
+  "environment_id": "45151208-ac94-48c0-82a9-cb38895186ed",
+  "environment_url": "https://cyberwave.com/mohids-workspace/envs/cheat-catching-chess-arm",
+  "workspace_id": "d7e06511-21b7-4e6a-ae67-16f72ac72c38",
+  "workspace_name": "Mohid's Workspace",
+  "project_id": "c88a17e1-90df-4329-9358-8827b33ac3fa",
+  "arm_twin_id": "1017e390-c47d-4e58-9fa6-c77007f33114",
+  "arm_asset": "the-robot-studio/so101",
+  "arm_pose_world": {
+    "xyz_m": [
+      -0.1681,
+      -0.2239,
+      0.0
+    ],
+    "yaw_deg": 90.0,
+    "quaternion_xyzw": [
+      0.0,
+      0.0,
+      0.70710678,
+      0.70710678
+    ],
+    "fixed_base": true,
+    "pan_axis_world_m": [
+      -0.145,
+      -0.2031
+    ],
+    "note": "v5: the SO-101 stands on the left (-x) green mat beside the Black (terracotta) player, reaching across the board along world +x. xyz_m is the base link origin; the shoulder-pan axis sits (0.0208, -0.0231) m from it in the arm's own frame, i.e. (+0.0231, +0.0208) m in the world at yaw +90, giving pan_axis_world_m. planner/board transform world points into the arm frame with this pose before IK (BoardGeometry.world_to_arm)."
   },
-  "h1": {
-   "twin_id": "4197875a-045c-47a7-b9c5-0d8962010d03",
-   "piece": "white_rook"
+  "camera_twin_id": "d8b50970-0caa-4c1b-92d7-0dd46994d762",
+  "camera_asset": "cyberwave/standard-cam",
+  "camera_pose_world": {
+    "xyz_m": [
+      0.0208,
+      -0.2031,
+      0.5
+    ],
+    "rotation": "pitch +90 deg (looking straight down)",
+    "note": "image axes: rank 1 on image-left, files run top->bottom/rotated 90deg vs board; calibrate homography from frame"
   },
-  "e2": {
-   "twin_id": "3d0ef101-eb90-49d6-bb91-d7fc8dcf0742",
-   "piece": "white_pawn"
+  "camera_resolution": {
+    "catalog_px": [
+      1280,
+      720
+    ],
+    "sim_latest_frame_px": [
+      640,
+      360
+    ],
+    "hfov_deg": 58.72,
+    "note": "REST latest-frame from MuJoCo returned 640x360 JPEG"
   },
-  "e8": {
-   "twin_id": "1a511b0b-a6d9-4b0d-b119-d0f4dac11681",
-   "piece": "black_king"
-  },
-  "h8": {
-   "twin_id": "57a9e91d-0089-41bc-b36b-c4d846900c2c",
-   "piece": "black_rook"
-  },
-  "e7": {
-   "twin_id": "c2399a30-d4c4-4e8d-bf6b-24ca8cc46c45",
-   "piece": "black_pawn"
-  }
- },
- "piece_spec": {
-  "assets": "custom procedural GLB (make_assets.py): King 42 mm, Rook 34 mm, Pawn 28.3 mm tall; 18 mm straight grip band (z 5-20 mm), base 20-21 mm dia",
-  "mass_kg": 0.022,
-  "mu_static": 1.2,
-  "mu_dynamic": 1.0,
-  "fixed_base": false,
-  "supported_simulation_backends": [
-   "playground",
-   "mujoco"
-  ],
-  "colors": {
-   "white": [
-    0.95,
-    0.94,
-    0.9,
-    1.0
-   ],
-   "black": [
-    0.14,
-    0.15,
-    0.18,
-    1.0
-   ]
-  },
-  "spawn_z_m": 0.0043,
-  "origin": "base centre"
- },
- "start_fen": "4k2r/4p3/8/8/8/8/4P3/4K2R w - - 0 1",
- "board": {
-  "square_pitch_mm": 25,
-  "board_size_mm": 200,
-  "near_edge_from_pan_axis_mm": 80,
-  "pan_axis_xy_m": [
-   0.0208,
-   -0.0231
-  ],
-  "a1_center_m": [
-   -0.06670000000000001,
-   -0.1156
-  ],
-  "h8_center_m": [
-   0.10830000000000001,
-   -0.2906
-  ],
-  "board_center_m": [
-   0.0208,
-   -0.2031
-  ],
-  "axes": "arm forward = world -y (ranks increase toward -y, rank 1 nearest arm); files a->h increase toward +x",
-  "board_slab": "fixed custom GLB twins: walnut frame (raised bevel 101.6-116.0 mm from centre, base to 117.2 mm) + tray rims + clock case (board_frame), maple light squares (board_light), walnut dark squares (board_dark), brass trim (board_trim), ivory 9.5 mm Liberation Sans Bold a-h / 1-8 coordinates on the rim (board_coords, collision-free); squares top z=0.004 m, 234.4x234.4 mm incl. frame, 25 mm squares, a1 dark; centred on board_center_m",
-  "top_surface_z_m": 0.004,
-  "piece_base_z_m": 0.0043
- },
- "controllable_joint_names": [
-  "_1",
-  "_2",
-  "_3",
-  "_4",
-  "_5",
-  "_6"
- ],
- "joint_name_roles": {
-  "_1": "shoulder_pan",
-  "_2": "shoulder_lift",
-  "_3": "elbow_flex",
-  "_4": "wrist_flex",
-  "_5": "wrist_roll",
-  "_6": "gripper"
- },
- "joint_limits_from_catalog_urdf": {
-  "_6": {
-   "lower_rad": -0.174533,
-   "upper_rad": 1.74533,
-   "lower_deg": -10.0,
-   "upper_deg": 100.0,
-   "child_link": "jaw",
-   "role": "gripper"
-  },
-  "_5": {
-   "lower_rad": -2.79253,
-   "upper_rad": 2.79253,
-   "lower_deg": -160.0,
-   "upper_deg": 160.0,
-   "child_link": "gripper",
-   "role": "wrist_roll"
-  },
-  "_4": {
-   "lower_rad": -1.65806,
-   "upper_rad": 1.65806,
-   "lower_deg": -95.0,
-   "upper_deg": 95.0,
-   "child_link": "wrist",
-   "role": "wrist_flex"
-  },
-  "_3": {
-   "lower_rad": -1.74533,
-   "upper_rad": 1.5708,
-   "lower_deg": -100.0,
-   "upper_deg": 90.0,
-   "child_link": "lower_arm",
-   "role": "elbow_flex"
-  },
-  "_2": {
-   "lower_rad": -1.74533,
-   "upper_rad": 1.74533,
-   "lower_deg": -100.0,
-   "upper_deg": 100.0,
-   "child_link": "upper_arm",
-   "role": "shoulder_lift"
-  },
-  "_1": {
-   "lower_rad": -1.91986,
-   "upper_rad": 1.91986,
-   "lower_deg": -110.0,
-   "upper_deg": 110.0,
-   "child_link": "shoulder",
-   "role": "shoulder_pan"
-  }
- },
- "calibration": {
-  "follower": {},
-  "note": "fresh simulated twin: robot.joints.calibration.get(robot_type='follower') returns empty joint_calibration; use URDF limits above"
- },
- "kinematics": {
-  "source": "catalog universal schema (so101_new_calib)",
-  "L1_upper_arm_mm": 116,
-  "L2_forearm_mm": 135,
-  "shoulder_lift_height_mm": 149,
-  "pan_axis_xy_m": [
-   0.0208,
-   -0.0231
-  ],
-  "zero_pose": "arm extends horizontally along world -y at z~0.26 m (directly under the overhead camera, occludes board)",
-  "tool_down_reach_check": "all 64 squares solvable top-down at z=12-60 mm (worst 0.7 mm err, 6.3 deg tilt at h8); z=80 mm hover at h8 tilts 8.4 deg",
-  "e4_hover_60mm_deg": {
-   "_1": -4.33,
-   "_2": -1.58,
-   "_3": 28.43,
-   "_4": 63.15,
-   "_5": 0.0
-  }
- },
- "test_results": {
-  "mujoco_preflight": "eligible, no blocking assets (cylinders accepted after per-twin mujoco opt-in)",
-  "sim_runs": [
-   {
-    "simulation_id": "7daeb910-7191-4f0d-98ac-db3331af5050",
-    "duration_cap_s": 600,
-    "stopped": true
-   },
-   {
-    "note": "second ~1 min run for command-gateway test",
-    "stopped": true
-   }
-  ],
-  "overhead_frame_captured": {
-   "ok": true,
-   "shape": [
-    360,
-    640,
-    3
-   ],
-   "mean": 120.20628761574073,
-   "path": "overhead_frame.png"
-  },
-  "joint_states_initial_REST": {
-   "_6": [
-    0.0,
-    "default"
-   ],
-   "_5": [
-    0.0,
-    "default"
-   ],
-   "_4": [
-    0.0,
-    "default"
-   ],
-   "_3": [
-    0.0,
-    "default"
-   ],
-   "_2": [
-    0.0,
-    "default"
-   ],
-   "_1": [
-    0.0,
-    "default"
-   ]
-  },
-  "rest_update_joint_state": "accepted (200) and echoed back by get_joint_states with position_source='state', but MuJoCo render unchanged -> NOT real motion",
-  "command_gateway_joint_update": "POST /twins/{uuid}/commands accepted ('sent'/'no_response'), render unchanged (<=6 px diff) -> NOT real motion",
-  "real_motion_verified": false,
-  "gripper_open_close_verified": false,
-  "blocker": "SDK joints.set() publishes over MQTT (mqtt.cyberwave.com:8883, topic cyberwave/joint/{twin}/update, source_type sim_tele). This box's network cannot complete a TLS handshake to port 8883 (SSL EOF), so live joint commands and encoder readback via MQTT are impossible from here.",
-  "gateway_variants": {
-   "v0": {
-    "cmd": "joint_update",
-    "data": {
-     "_2": -0.9,
-     "_3": 0.9,
-     "source_type": "sim_tele"
+  "piece_twin_ids": {
+    "e1": {
+      "twin_id": "d94d3a64-104d-469c-a926-8e8c929a4c01",
+      "piece": "white_king"
     },
-    "result": "no_response None None",
-    "pixel_diff_vs_base": 0.01545138888888889,
-    "hdr": {}
-   },
-   "v1": {
-    "cmd": "joint_update",
-    "data": {
-     "mode": "absolute",
-     "positions": {
-      "_2": -0.9,
-      "_3": 0.9
-     }
+    "h1": {
+      "twin_id": "4197875a-045c-47a7-b9c5-0d8962010d03",
+      "piece": "white_rook"
     },
-    "result": "no_response None None",
-    "pixel_diff_vs_base": 0.22722800925925926,
-    "hdr": {}
-   },
-   "v2": {
-    "cmd": "joint_update",
-    "data": {
-     "positions": {
-      "_1": 0.8
-     }
+    "e2": {
+      "twin_id": "3d0ef101-eb90-49d6-bb91-d7fc8dcf0742",
+      "piece": "white_pawn"
     },
-    "result": "no_response None None",
-    "pixel_diff_vs_base": 0.2275954861111111,
-    "hdr": {}
-   },
-   "v3": {
-    "cmd": "set_joints",
-    "data": {
-     "positions": {
-      "_1": 0.8
-     }
+    "e8": {
+      "twin_id": "1a511b0b-a6d9-4b0d-b119-d0f4dac11681",
+      "piece": "black_king"
     },
-    "result": "no_response None None",
-    "pixel_diff_vs_base": 0.23152922453703703,
-    "hdr": {}
-   },
-   "js": {
-    "_6": [
-     0.0,
-     "state"
+    "h8": {
+      "twin_id": "57a9e91d-0089-41bc-b36b-c4d846900c2c",
+      "piece": "black_rook"
+    },
+    "e7": {
+      "twin_id": "c2399a30-d4c4-4e8d-bf6b-24ca8cc46c45",
+      "piece": "black_pawn"
+    }
+  },
+  "piece_spec": {
+    "assets": "custom procedural GLB (make_assets.py): King 42 mm, Rook 34 mm, Pawn 28.3 mm tall; 18 mm straight grip band (z 5-20 mm), base 20-21 mm dia",
+    "mass_kg": 0.022,
+    "mu_static": 1.2,
+    "mu_dynamic": 1.0,
+    "fixed_base": false,
+    "supported_simulation_backends": [
+      "playground",
+      "mujoco"
     ],
-    "_5": [
-     0.0,
-     "state"
+    "colors": {
+      "white": [
+        0.95,
+        0.94,
+        0.9,
+        1.0
+      ],
+      "black": [
+        0.14,
+        0.15,
+        0.18,
+        1.0
+      ]
+    },
+    "spawn_z_m": 0.0043,
+    "origin": "base centre"
+  },
+  "start_fen": "4k2r/4p3/8/8/8/8/4P3/4K2R w - - 0 1",
+  "board": {
+    "square_pitch_mm": 25,
+    "board_size_mm": 200,
+    "near_edge_from_pan_axis_mm": 80,
+    "pan_axis_xy_m": [
+      0.0208,
+      -0.0231
     ],
-    "_4": [
-     0.0,
-     "state"
+    "a1_center_m": [
+      -0.06670000000000001,
+      -0.1156
     ],
-    "_3": [
-     0.0,
-     "state"
+    "h8_center_m": [
+      0.10830000000000001,
+      -0.2906
     ],
-    "_2": [
-     0.0,
-     "state"
+    "board_center_m": [
+      0.0208,
+      -0.2031
     ],
-    "_1": [
-     0.0,
-     "state"
+    "axes": "board ranks increase toward -y, files a->h toward +x (unchanged); from the v5 arm pose the arm reaches along +x, so a-file is its near side and h-file its far side",
+    "board_slab": "fixed custom GLB twins: walnut frame (raised bevel 101.6-116.0 mm from centre, base to 117.2 mm) + tray rims + clock case (board_frame), maple light squares (board_light), walnut dark squares (board_dark), brass trim (board_trim), ivory 9.5 mm Liberation Sans Bold a-h / 1-8 coordinates on the rim (board_coords, collision-free); squares top z=0.004 m, 234.4x234.4 mm incl. frame, 25 mm squares, a1 dark; centred on board_center_m",
+    "top_surface_z_m": 0.004,
+    "piece_base_z_m": 0.0043,
+    "pan_axis_xy_m_note": "Layout anchor of the board (the pan axis of an arm at the origin with yaw 0). It places the squares; it is no longer where the arm stands, see arm_pose_world."
+  },
+  "controllable_joint_names": [
+    "_1",
+    "_2",
+    "_3",
+    "_4",
+    "_5",
+    "_6"
+  ],
+  "joint_name_roles": {
+    "_1": "shoulder_pan",
+    "_2": "shoulder_lift",
+    "_3": "elbow_flex",
+    "_4": "wrist_flex",
+    "_5": "wrist_roll",
+    "_6": "gripper"
+  },
+  "joint_limits_from_catalog_urdf": {
+    "_6": {
+      "lower_rad": -0.174533,
+      "upper_rad": 1.74533,
+      "lower_deg": -10.0,
+      "upper_deg": 100.0,
+      "child_link": "jaw",
+      "role": "gripper"
+    },
+    "_5": {
+      "lower_rad": -2.79253,
+      "upper_rad": 2.79253,
+      "lower_deg": -160.0,
+      "upper_deg": 160.0,
+      "child_link": "gripper",
+      "role": "wrist_roll"
+    },
+    "_4": {
+      "lower_rad": -1.65806,
+      "upper_rad": 1.65806,
+      "lower_deg": -95.0,
+      "upper_deg": 95.0,
+      "child_link": "wrist",
+      "role": "wrist_flex"
+    },
+    "_3": {
+      "lower_rad": -1.74533,
+      "upper_rad": 1.5708,
+      "lower_deg": -100.0,
+      "upper_deg": 90.0,
+      "child_link": "lower_arm",
+      "role": "elbow_flex"
+    },
+    "_2": {
+      "lower_rad": -1.74533,
+      "upper_rad": 1.74533,
+      "lower_deg": -100.0,
+      "upper_deg": 100.0,
+      "child_link": "upper_arm",
+      "role": "shoulder_lift"
+    },
+    "_1": {
+      "lower_rad": -1.91986,
+      "upper_rad": 1.91986,
+      "lower_deg": -110.0,
+      "upper_deg": 110.0,
+      "child_link": "shoulder",
+      "role": "shoulder_pan"
+    }
+  },
+  "calibration": {
+    "follower": {},
+    "note": "fresh simulated twin: robot.joints.calibration.get(robot_type='follower') returns empty joint_calibration; use URDF limits above"
+  },
+  "kinematics": {
+    "source": "catalog universal schema (so101_new_calib)",
+    "L1_upper_arm_mm": 116,
+    "L2_forearm_mm": 135,
+    "shoulder_lift_height_mm": 149,
+    "pan_axis_xy_m": [
+      0.0208,
+      -0.0231
+    ],
+    "zero_pose": "arm extends horizontally along world -y at z~0.26 m (directly under the overhead camera, occludes board)",
+    "tool_down_reach_check": "all 64 squares solvable top-down at z=12-60 mm (worst 0.7 mm err, 6.3 deg tilt at h8); z=80 mm hover at h8 tilts 8.4 deg",
+    "e4_hover_60mm_deg": {
+      "_1": -4.33,
+      "_2": -1.58,
+      "_3": 28.43,
+      "_4": 63.15,
+      "_5": 0.0
+    },
+    "pan_axis_xy_m_note": "shoulder-pan axis in the arm's own base frame (unchanged); world position = arm_pose_world rotated by yaw and translated"
+  },
+  "test_results": {
+    "mujoco_preflight": "eligible, no blocking assets (cylinders accepted after per-twin mujoco opt-in)",
+    "sim_runs": [
+      {
+        "simulation_id": "7daeb910-7191-4f0d-98ac-db3331af5050",
+        "duration_cap_s": 600,
+        "stopped": true
+      },
+      {
+        "note": "second ~1 min run for command-gateway test",
+        "stopped": true
+      }
+    ],
+    "overhead_frame_captured": {
+      "ok": true,
+      "shape": [
+        360,
+        640,
+        3
+      ],
+      "mean": 120.20628761574073,
+      "path": "overhead_frame.png"
+    },
+    "joint_states_initial_REST": {
+      "_6": [
+        0.0,
+        "default"
+      ],
+      "_5": [
+        0.0,
+        "default"
+      ],
+      "_4": [
+        0.0,
+        "default"
+      ],
+      "_3": [
+        0.0,
+        "default"
+      ],
+      "_2": [
+        0.0,
+        "default"
+      ],
+      "_1": [
+        0.0,
+        "default"
+      ]
+    },
+    "rest_update_joint_state": "accepted (200) and echoed back by get_joint_states with position_source='state', but MuJoCo render unchanged -> NOT real motion",
+    "command_gateway_joint_update": "POST /twins/{uuid}/commands accepted ('sent'/'no_response'), render unchanged (<=6 px diff) -> NOT real motion",
+    "real_motion_verified": false,
+    "gripper_open_close_verified": false,
+    "blocker": "SDK joints.set() publishes over MQTT (mqtt.cyberwave.com:8883, topic cyberwave/joint/{twin}/update, source_type sim_tele). This box's network cannot complete a TLS handshake to port 8883 (SSL EOF), so live joint commands and encoder readback via MQTT are impossible from here.",
+    "gateway_variants": {
+      "v0": {
+        "cmd": "joint_update",
+        "data": {
+          "_2": -0.9,
+          "_3": 0.9,
+          "source_type": "sim_tele"
+        },
+        "result": "no_response None None",
+        "pixel_diff_vs_base": 0.01545138888888889,
+        "hdr": {}
+      },
+      "v1": {
+        "cmd": "joint_update",
+        "data": {
+          "mode": "absolute",
+          "positions": {
+            "_2": -0.9,
+            "_3": 0.9
+          }
+        },
+        "result": "no_response None None",
+        "pixel_diff_vs_base": 0.22722800925925926,
+        "hdr": {}
+      },
+      "v2": {
+        "cmd": "joint_update",
+        "data": {
+          "positions": {
+            "_1": 0.8
+          }
+        },
+        "result": "no_response None None",
+        "pixel_diff_vs_base": 0.2275954861111111,
+        "hdr": {}
+      },
+      "v3": {
+        "cmd": "set_joints",
+        "data": {
+          "positions": {
+            "_1": 0.8
+          }
+        },
+        "result": "no_response None None",
+        "pixel_diff_vs_base": 0.23152922453703703,
+        "hdr": {}
+      },
+      "js": {
+        "_6": [
+          0.0,
+          "state"
+        ],
+        "_5": [
+          0.0,
+          "state"
+        ],
+        "_4": [
+          0.0,
+          "state"
+        ],
+        "_3": [
+          0.0,
+          "state"
+        ],
+        "_2": [
+          0.0,
+          "state"
+        ],
+        "_1": [
+          0.0,
+          "state"
+        ]
+      }
+    }
+  },
+  "scene_version": 3,
+  "v1_backup": "scene_config_v1_backup.json",
+  "board_twin_ids": {
+    "board_frame": "d5183028-a450-47fc-a737-7541959b4e0c",
+    "board_light": "ae3186a0-5f7a-4a09-a11f-93c7870db65b",
+    "board_dark": "0429712f-68b6-43bb-a7f6-4e31eb73a628"
+  },
+  "custom_assets": {
+    "white_king": "mohids-workspace/chess_white_king",
+    "black_king": "mohids-workspace/chess_black_king",
+    "white_rook": "mohids-workspace/chess_white_rook",
+    "black_rook": "mohids-workspace/chess_black_rook",
+    "white_pawn": "mohids-workspace/chess_white_pawn",
+    "black_pawn": "mohids-workspace/chess_black_pawn",
+    "board_frame": "mohids-workspace/chess_board_frame",
+    "board_light": "mohids-workspace/chess_board_light",
+    "board_dark": "mohids-workspace/chess_board_dark"
+  },
+  "custom_asset_ids": {
+    "white_king": "fb9016e7-e3c4-4106-9984-f5bfb63ca329",
+    "black_king": "02d57475-d26f-44c3-925c-92d6eb9ddc11",
+    "white_rook": "bc12a6a0-7da4-4c08-9392-bcc84393cc3b",
+    "black_rook": "785f15c2-8a2e-4961-966c-b30a6e8795d9",
+    "white_pawn": "acff27e0-adb6-49e0-9b9d-fef0269dc6fe",
+    "black_pawn": "1fe13560-ba84-44ca-8a3e-d1809eea3f92",
+    "board_frame": "d1267be3-5e48-40f5-bcf0-e32df588ccea",
+    "board_light": "98fe1a0c-f796-4acb-9f81-f978655ec540",
+    "board_dark": "8b940036-711a-4894-a367-40e7bb8cf970"
+  },
+  "hero_camera_twin_id": "33e3e64c-495b-4d14-98d7-5ff1752328ce",
+  "hero_camera_pose_world": {
+    "xyz_m": [
+      0.55,
+      -0.58,
+      0.36
+    ],
+    "yaw_deg": 147.22,
+    "pitch_deg": 21.75,
+    "look_at_m": [
+      -0.04,
+      -0.2,
+      0.08
+    ],
+    "note": "v5: 3/4 view from the +x/-y corner so the orange player's head does not hide the SO-101 and camera stand on the left green mat; frames both players, the board, the arm and the stand"
+  },
+  "visual_upgrade_results": {
+    "custom_glb_in_mujoco": "works (movable pieces + fixed board), per-twin material colour via universal-schema patch; GLB vertex colours/multi-material are ignored (single flat colour per twin) so board is split into 3 twins",
+    "frames": [
+      "overhead_frame_refined.png (arm yawed 180 for capture, restored to 0)",
+      "overhead_frame_refined_arm_zero_pose.png (arm at zero pose occludes board)",
+      "hero_frame_refined.png"
     ]
-   }
+  },
+  "overhead_homography": {
+    "source": "measured on a real 640x360 MuJoCo latest-frame of scene v3 (arm spawned parked); inner checker grid lines fitted to ~0.1 px, 17.35 px per 25 mm square, tests/fixtures/mujoco_overhead_start.png",
+    "image_size_px": [
+      640,
+      360
+    ],
+    "board_corners_px": [
+      [
+        250.08,
+        261.26
+      ],
+      [
+        250.08,
+        122.51
+      ],
+      [
+        388.92,
+        122.51
+      ],
+      [
+        388.92,
+        261.26
+      ]
+    ],
+    "corner_order": "outer corner of the 8x8 playing area at a1, h1, h8, a8 (matches BoardGeometry.corners_mm())",
+    "axes": "image +u follows world -y (rank 1 on the left, ranks increase to the right); image -v follows world +x (file a at the bottom, file h at the top)",
+    "note": "a1 is a dark square (standard parity) in scene v3; detect_board does not depend on that parity."
+  },
+  "spare_twin_ids": {
+    "spare_white_pawn": {
+      "twin_id": "1873dbdd-62bb-4f05-8df3-f7333c3e6acf",
+      "color": "white",
+      "kind": "p",
+      "x_mm": -112.2,
+      "y_mm": -119.1
+    }
+  },
+  "table": {
+    "piece_rest_z_m": 0.0018,
+    "top_surface_z_m": 0.0015,
+    "note": "oak tabletop 0.95 x 0.80 m, top at z=0.0015 m; pieces resting on the table sit at z=0.0018 m",
+    "felt_top_z_m": 0.0021,
+    "piece_rest_on_felt_z_m": 0.0024,
+    "felt_rects_mm": [
+      [
+        -340.0,
+        -101.5,
+        -340.0,
+        -55.0
+      ]
+    ],
+    "hold_bay_mm": [
+      350.0,
+      150.0
+    ],
+    "felt_note": "v5: one green felt mat (props_felt, 0.6 mm above the table top) left of the board carries the arm, camera stand, spare pieces (north end) and capture graveyard (south end); pieces resting on it need z=0.0024. hold_bay_mm is the on-table parking spot where the grasp assist keeps a gripped piece between the grasp and the first carry waypoint",
+    "spare_note": "v5: spare tray = north end of the left mat, capture graveyard = south end"
+  },
+  "prop_twin_ids": {
+    "board_trim": "1fdae4bf-4c2e-4384-9dab-0b8691b5277b",
+    "props_table": "5db65e04-1f1a-454c-a841-847c6ed9da86",
+    "props_rig": "2703b5be-8c52-4d25-b705-04824a4fd64e",
+    "props_felt": "3787b970-5cc1-4c30-93a5-f81f180b25fa",
+    "props_ivory": "0cc4a3d7-4751-459b-958a-0f096674516e",
+    "props_skin": "3309bfb2-b729-4b3f-b67d-cc039ec2b7d5",
+    "props_jacket_a": "2cef587b-368b-4397-8a8d-6d5cde2c268a",
+    "props_jacket_b": "a520c5dc-8c41-413e-9415-92264aaac991",
+    "spare_white_pawn": "1873dbdd-62bb-4f05-8df3-f7333c3e6acf"
+  },
+  "players_note": "v5 seating: White player (navy, props_jacket_a) behind rank 1 at (-0.200, 0.140) facing -y; Black player (terracotta, props_jacket_b) behind rank 8 at (0.0208, -0.485) facing +y; the SO-101 and the camera stand sit on the left green mat between them, level with the board centre; chess clock at (-0.130, -0.372)",
+  "board_coords_twin_id": "a4c23942-3315-4189-8124-62add5c94ae1",
+  "trays": {
+    "note": "v5: the +x capture tray is out of reach of the left-hand arm (>300 mm from the pan axis), so capture and spare slots live on the left mat. World millimetres, slot centres, graveyard filled in listed order.",
+    "graveyard_slots_mm": [
+      [
+        -110.0,
+        -296.0
+      ],
+      [
+        -134.0,
+        -296.0
+      ],
+      [
+        -158.0,
+        -296.0
+      ],
+      [
+        -110.0,
+        -322.0
+      ],
+      [
+        -134.0,
+        -322.0
+      ],
+      [
+        -158.0,
+        -322.0
+      ]
+    ],
+    "spare_slots_mm": [
+      [
+        -112.2,
+        -119.1
+      ],
+      [
+        -136.2,
+        -119.1
+      ],
+      [
+        -112.2,
+        -93.1
+      ],
+      [
+        -136.2,
+        -93.1
+      ],
+      [
+        -112.2,
+        -67.1
+      ],
+      [
+        -136.2,
+        -67.1
+      ]
+    ]
+  },
+  "camera_stand": {
+    "twin_id": "2703b5be-8c52-4d25-b705-04824a4fd64e",
+    "mounting_plate_world_m": {
+      "x": [
+        -0.325,
+        -0.108
+      ],
+      "y": [
+        -0.268,
+        -0.138
+      ],
+      "note": "graphite plate under the arm base"
+    },
+    "mast_base_world_m": [
+      -0.275,
+      -0.2031
+    ],
+    "mast_height_m": 0.572,
+    "boom": "horizontal along +x at z=0.572 m from the mast to the clamp above the board centre (0.0208, -0.2031); drop rod to the camera mount plate at z=0.523 m",
+    "overhead_camera_world_m": [
+      0.0208,
+      -0.2031,
+      0.5
+    ],
+    "note": "v5: moved from behind the arm on +y to the left mat behind the arm on -x; camera pose and overhead homography unchanged"
   }
- },
- "scene_version": 3,
- "v1_backup": "scene_config_v1_backup.json",
- "board_twin_ids": {
-  "board_frame": "d5183028-a450-47fc-a737-7541959b4e0c",
-  "board_light": "ae3186a0-5f7a-4a09-a11f-93c7870db65b",
-  "board_dark": "0429712f-68b6-43bb-a7f6-4e31eb73a628"
- },
- "custom_assets": {
-  "white_king": "mohids-workspace/chess_white_king",
-  "black_king": "mohids-workspace/chess_black_king",
-  "white_rook": "mohids-workspace/chess_white_rook",
-  "black_rook": "mohids-workspace/chess_black_rook",
-  "white_pawn": "mohids-workspace/chess_white_pawn",
-  "black_pawn": "mohids-workspace/chess_black_pawn",
-  "board_frame": "mohids-workspace/chess_board_frame",
-  "board_light": "mohids-workspace/chess_board_light",
-  "board_dark": "mohids-workspace/chess_board_dark"
- },
- "custom_asset_ids": {
-  "white_king": "fb9016e7-e3c4-4106-9984-f5bfb63ca329",
-  "black_king": "02d57475-d26f-44c3-925c-92d6eb9ddc11",
-  "white_rook": "bc12a6a0-7da4-4c08-9392-bcc84393cc3b",
-  "black_rook": "785f15c2-8a2e-4961-966c-b30a6e8795d9",
-  "white_pawn": "acff27e0-adb6-49e0-9b9d-fef0269dc6fe",
-  "black_pawn": "1fe13560-ba84-44ca-8a3e-d1809eea3f92",
-  "board_frame": "d1267be3-5e48-40f5-bcf0-e32df588ccea",
-  "board_light": "98fe1a0c-f796-4acb-9f81-f978655ec540",
-  "board_dark": "8b940036-711a-4894-a367-40e7bb8cf970"
- },
- "hero_camera_twin_id": "33e3e64c-495b-4d14-98d7-5ff1752328ce",
- "hero_camera_pose_world": {
-  "xyz_m": [
-   0.5,
-   -0.8,
-   0.4
-  ],
-  "yaw_deg": 126.29262972847958,
-  "pitch_deg": 20.69729579069919,
-  "look_at_m": [
-   0.03,
-   -0.16,
-   0.1
-  ],
-  "note": "pulled back to frame both players, the SO-101, the overhead boom, the board, trays and chess clock"
- },
- "visual_upgrade_results": {
-  "custom_glb_in_mujoco": "works (movable pieces + fixed board), per-twin material colour via universal-schema patch; GLB vertex colours/multi-material are ignored (single flat colour per twin) so board is split into 3 twins",
-  "frames": [
-   "overhead_frame_refined.png (arm yawed 180 for capture, restored to 0)",
-   "overhead_frame_refined_arm_zero_pose.png (arm at zero pose occludes board)",
-   "hero_frame_refined.png"
-  ]
- },
- "overhead_homography": {
-  "source": "measured on a real 640x360 MuJoCo latest-frame of scene v3 (arm spawned parked); inner checker grid lines fitted to ~0.1 px, 17.35 px per 25 mm square, tests/fixtures/mujoco_overhead_start.png",
-  "image_size_px": [
-   640,
-   360
-  ],
-  "board_corners_px": [
-   [
-    250.08,
-    261.26
-   ],
-   [
-    250.08,
-    122.51
-   ],
-   [
-    388.92,
-    122.51
-   ],
-   [
-    388.92,
-    261.26
-   ]
-  ],
-  "corner_order": "outer corner of the 8x8 playing area at a1, h1, h8, a8 (matches BoardGeometry.corners_mm())",
-  "axes": "image +u follows world -y (rank 1 on the left, ranks increase to the right); image -v follows world +x (file a at the bottom, file h at the top)",
-  "note": "a1 is a dark square (standard parity) in scene v3; detect_board does not depend on that parity."
- },
- "spare_twin_ids": {
-  "spare_white_pawn": {
-   "twin_id": "1873dbdd-62bb-4f05-8df3-f7333c3e6acf",
-   "color": "white",
-   "kind": "p",
-   "x_mm": -112.2,
-   "y_mm": -119.1
-  }
- },
- "table": {
-  "piece_rest_z_m": 0.0018,
-  "top_surface_z_m": 0.0015,
-  "note": "oak tabletop 0.95 x 0.80 m, top at z=0.0015 m; pieces resting on the table sit at z=0.0018 m",
-  "felt_top_z_m": 0.0021,
-  "piece_rest_on_felt_z_m": 0.0024,
-  "felt_rects_mm": [
-   [
-    142.8,
-    191.0,
-    -273.0,
-    -105.0
-   ],
-   [
-    -150.0,
-    -101.5,
-    -273.0,
-    -105.0
-   ]
-  ],
-  "hold_bay_mm": [
-   350.0,
-   150.0
-  ],
-  "felt_note": "capture graveyard (+x) and spare tray (-x) felt panels (shifted 11 mm outward in v4 for the wider walnut rim) sit 0.6 mm above the table top (props_felt), so pieces resting there need z=0.0024; hold_bay_mm is the on-table parking spot where the grasp assist keeps a gripped piece between the grasp and the first carry waypoint",
-  "spare_note": "v4: trays shifted 11 mm outward for the wider rim"
- },
- "prop_twin_ids": {
-  "board_trim": "1fdae4bf-4c2e-4384-9dab-0b8691b5277b",
-  "props_table": "5db65e04-1f1a-454c-a841-847c6ed9da86",
-  "props_rig": "2703b5be-8c52-4d25-b705-04824a4fd64e",
-  "props_felt": "3787b970-5cc1-4c30-93a5-f81f180b25fa",
-  "props_ivory": "0cc4a3d7-4751-459b-958a-0f096674516e",
-  "props_skin": "3309bfb2-b729-4b3f-b67d-cc039ec2b7d5",
-  "props_jacket_a": "2cef587b-368b-4397-8a8d-6d5cde2c268a",
-  "props_jacket_b": "a520c5dc-8c41-413e-9415-92264aaac991",
-  "spare_white_pawn": "1873dbdd-62bb-4f05-8df3-f7333c3e6acf"
- },
- "players_note": "v4 seating: White player (navy, props_jacket_a) behind rank 1 at (-0.200, 0.140) facing -y with the SO-101 on their left; Black player (terracotta, props_jacket_b) behind rank 8 at (0.0208, -0.485) facing +y; chess clock at (-0.130, -0.372)",
- "board_coords_twin_id": "a4c23942-3315-4189-8124-62add5c94ae1"
 }
