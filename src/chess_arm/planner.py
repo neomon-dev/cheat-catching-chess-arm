@@ -15,6 +15,13 @@ actually closed or opened) before the next segment or the grasp assist
 acts. The final ``retreat`` keyframe carries a ``clear`` event: the arm
 is back at transit height, clear of the board.
 
+Three sparse ``carry`` events ride along each transfer so a simulation
+grasp assist can show the piece travelling with the arm: the ``lift``
+keyframe (above the source square), the middle sample of the transit
+segment, and the ``carry`` keyframe (hovering above the destination).
+They carry no dwell and never require an encoder read-back, so the 20 Hz
+joint stream is not slowed down by them.
+
 Gripper angles follow the SO-101 tutorial: 0° is fully shut and higher
 is more open. Chess pieces are closed to 12°, not 0°, so the jaws do not
 bottom out on the wood.
@@ -49,6 +56,29 @@ MIN_SEGMENT_STEPS = 3
 HOLD_TRAVEL_S = 0.1
 HOLD_SETTLE_S = 0.3
 HOLD_JAWS_S = 0.6
+
+
+CARRY_EVENT = "carry"
+_TRANSIT_SUFFIX = ": carry"
+
+
+def mark_transit_midpoints(poses: list[Pose]) -> list[Pose]:
+    """Tag the middle ramp sample of every transit segment with a ``carry`` event.
+
+    A transit segment is the run of samples that ends at a ``...: carry``
+    keyframe. The keyframe itself and the ``lift`` keyframe already carry
+    the event, so each transfer gets three sparse carry waypoints.
+    """
+    start = 0
+    for index, pose in enumerate(poses):
+        if pose.event is not None or index == len(poses) - 1:
+            if pose.label.endswith(_TRANSIT_SUFFIX) and pose.event == CARRY_EVENT:
+                inner = [i for i in range(start, index) if poses[i].event is None]
+                if inner:
+                    middle = inner[len(inner) // 2]
+                    poses[middle].event = CARRY_EVENT
+            start = index + 1
+    return poses
 
 
 class TrayEmptyError(RuntimeError):
@@ -181,8 +211,10 @@ class Planner:
 
     def _ramp(self, frames: list[Pose]) -> list[Pose]:
         if self.ramp_steps is not None:
-            return ramp(frames, self.ramp_steps)
-        return ramp(frames, max_step_deg=self.max_step_deg, ease=True)
+            poses = ramp(frames, self.ramp_steps)
+        else:
+            poses = ramp(frames, max_step_deg=self.max_step_deg, ease=True)
+        return mark_transit_midpoints(poses)
 
     def plan_pick_place(
         self,
@@ -316,8 +348,12 @@ class Planner:
             self._pose(
                 px, py, pz, GRIPPER_SHUT_DEG, f"{label}: grasp", event="grasp", hold_s=HOLD_JAWS_S
             ),
-            self._pose(px, py, transit, GRIPPER_SHUT_DEG, f"{label}: lift", hold_s=HOLD_TRAVEL_S),
-            self._pose(dx, dy, transit, GRIPPER_SHUT_DEG, f"{label}: carry", hold_s=HOLD_TRAVEL_S),
+            self._pose(
+                px, py, transit, GRIPPER_SHUT_DEG, f"{label}: lift", event=CARRY_EVENT, hold_s=HOLD_TRAVEL_S
+            ),
+            self._pose(
+                dx, dy, transit, GRIPPER_SHUT_DEG, f"{label}: carry", event=CARRY_EVENT, hold_s=HOLD_TRAVEL_S
+            ),
             self._pose(dx, dy, dz, GRIPPER_SHUT_DEG, f"{label}: lower", hold_s=HOLD_SETTLE_S),
             self._pose(
                 dx, dy, dz, GRIPPER_OPEN_DEG, f"{label}: release", event="release", hold_s=HOLD_JAWS_S

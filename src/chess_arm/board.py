@@ -171,7 +171,10 @@ class BoardGeometry:
         """
         if side not in ("north", "south"):
             raise ValueError("side must be 'north' or 'south'")
-        gap_mm = 22.0
+        # 33 mm from the playing edge: the walnut rim runs to 117.2 mm from
+        # the board centre (17.2 mm past the squares) and the felt starts
+        # just beyond it, so the first slot's 21 mm base sits on the felt.
+        gap_mm = 33.0
         col_pitch = 24.0
         row_pitch = 28.0
         if side == "north":

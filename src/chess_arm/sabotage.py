@@ -38,6 +38,7 @@ ILLEGAL_MOVE = "illegal_move"
 STOLEN_PIECE = "stolen_piece"
 DISPLACED_PIECE = "displaced_piece"
 NO_CHANGE = "no_change"
+EXTRA_PIECE = "extra_piece"
 UNEXPLAINED = "unexplained"
 
 
@@ -167,6 +168,22 @@ def classify(
         kind = piece.symbol().lower() if piece is not None else "?"
         kind_name = KIND_NAME.get(kind, kind)
         side = "white" if board.turn == chess.WHITE else "black"
+        if color != side:
+            return Verdict(
+                kind=ILLEGAL_MOVE,
+                detail=f"opponent piece moved: {color} piece {source} -> {offending} on {side}'s turn",
+                source_square=source,
+                offending_square=offending,
+                alert=_alert(
+                    "cheating_detected",
+                    f"Opponent piece moved on {side}'s turn: {kind_name} {source} to {offending}",
+                    (
+                        f"It is {side}'s turn, but the {color} {kind_name} left {source} for "
+                        f"{offending}. Restoring it from {offending} to {source}."
+                    ),
+                    "warning",
+                ),
+            )
         return Verdict(
             kind=ILLEGAL_MOVE,
             detail=f"illegal move: {color} piece {source} -> {offending}",
@@ -179,6 +196,22 @@ def classify(
                     f"Illegal move on {side}'s turn. The {color} {kind_name} left {source} "
                     f"for {offending}, which is not a legal move. "
                     f"Restoring it from {offending} to {source}."
+                ),
+                "warning",
+            ),
+        )
+    if gained and len(gained) == 1 and not lost and not flipped:
+        square, color = gained[0]
+        return Verdict(
+            kind=EXTRA_PIECE,
+            detail=f"extra {color} piece placed on {square}",
+            offending_square=square,
+            alert=_alert(
+                "cheating_detected",
+                f"Extra piece placed on {square}",
+                (
+                    f"A {color} piece appeared on the empty square {square} without a move. "
+                    "Removing it to the capture tray."
                 ),
                 "warning",
             ),

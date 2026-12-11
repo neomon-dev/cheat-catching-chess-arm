@@ -32,6 +32,7 @@ from chess_arm.planner import Planner, TrayEmptyError, TrayState, placed_squares
 from chess_arm.robot import MockRobotBackend, RobotBackend
 from chess_arm.sabotage import (
     DISPLACED_PIECE,
+    EXTRA_PIECE,
     ILLEGAL_MOVE,
     LEGAL_MOVE,
     NO_CHANGE,
@@ -92,19 +93,37 @@ class ClosedLoopController:
         self.metrics = metrics if metrics is not None else TrialMetrics()
         self.offset_threshold_mm = offset_threshold_mm
         self.geometry = planner.geometry
+        # Kept for annotated frames: the latest look, and the first look of
+        # the current turn with the position the engine expected before it.
+        self.last_frame = None
+        self.last_observation: BoardObservation | None = None
+        self.turn_frame = None
+        self.turn_observation: BoardObservation | None = None
+        self.turn_expected: dict[str, str] | None = None
+        self.turn_verdict: Verdict | None = None
 
     def observe(self) -> BoardObservation:
-        return detect_board(self.robot.capture_frame(), self.homography, self.geometry)
+        frame = self.robot.capture_frame()
+        observation = detect_board(frame, self.homography, self.geometry)
+        self.last_frame = frame
+        self.last_observation = observation
+        return observation
 
     def settle_human_turn(self) -> TurnResult:
         """Capture, classify, act, and verify. Returns the trace of what happened."""
         started = time.perf_counter()
+        from chess_arm.sabotage import color_map
+
+        self.turn_expected = color_map(self.engine.board)
         observation = self.observe()
+        self.turn_frame = self.last_frame
+        self.turn_observation = observation
         verdict = classify(
             self.engine.board,
             observation,
             offset_threshold_mm=self.offset_threshold_mm,
         )
+        self.turn_verdict = verdict
         trace = [verdict.detail]
         alert_types: list[str] = []
         if verdict.alert is not None:
@@ -120,6 +139,8 @@ class ClosedLoopController:
             ok, retries = self._recenter(verdict, trace, alert_types)
         elif verdict.kind == STOLEN_PIECE:
             ok, retries = self._recover(verdict, trace, alert_types)
+        elif verdict.kind == EXTRA_PIECE:
+            ok, retries = self._remove_extra(verdict, observation, trace, alert_types)
         elif verdict.kind == NO_CHANGE:
             ok = True
         else:
@@ -229,6 +250,34 @@ class ClosedLoopController:
             trace,
             alert_types,
             what="restore",
+        )
+        self.metrics.record_recovery(ok)
+        return ok, retries
+
+    def _remove_extra(
+        self,
+        verdict: Verdict,
+        observation: BoardObservation,
+        trace: list[str],
+        alert_types: list[str],
+    ) -> tuple[bool, int]:
+        """Pick an unauthorised piece off ``offending_square`` into the capture tray."""
+        square = verdict.offending_square
+        if square is None:
+            trace.append("extra piece had no square")
+            return False, 0
+        dx, dy = observation.offset_mm(square)
+        centre_x, centre_y, _z = self.geometry.square_center_mm(square)
+        pick = (centre_x + dx, centre_y + dy, self.geometry.grasp_z_mm)
+        try:
+            slot = self.trays.take_graveyard()
+            trajectory = self.planner.plan_pick_place(pick, slot, f"remove extra piece {square} to tray")
+        except (UnreachableError, JointLimitError, TrayEmptyError) as exc:
+            trace.append(f"extra-piece removal plan failed: {exc}")
+            self.metrics.record_recovery(False)
+            return False, 0
+        ok, retries = self._execute_verified(
+            trajectory, self.engine.board.copy(), [], trace, alert_types, what=f"remove extra {square}"
         )
         self.metrics.record_recovery(ok)
         return ok, retries
