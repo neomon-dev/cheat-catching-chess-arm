@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "chess-arm"
 version = "0.1.0"
-description = "Phase 1 offline core of a cheat-catching SO-101 chess arm"
+description = "Cheat-catching SO-101 chess arm for Cyberwave MuJoCo"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
