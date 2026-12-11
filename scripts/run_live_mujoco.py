@@ -235,9 +235,19 @@ def live_demo(backend: CyberwaveRobotBackend, scene: dict) -> int:
 def live_interactive(backend: CyberwaveRobotBackend, scene: dict) -> int:
     geometry, assist, engine, metrics, controller = _setup_live_session(backend, scene)
     print("interactive live mode, MQTT on port 8883, simulation will be stopped on exit")
-    reset_pieces(assist, scene, geometry)
-    if not controller.verify_start():
-        print("start position from the camera did not match the expected board")
+    reset_scene_pieces(assist, scene, geometry)
+    start = controller.observe().occupancy_map()
+    expected = {
+        chess.square_name(sq): "white" if piece.color else "black"
+        for sq, piece in engine.board.piece_map().items()
+    }
+    wrong = {
+        sq: (start[sq], expected.get(sq, "empty"))
+        for sq in start
+        if start[sq] != expected.get(sq, "empty")
+    }
+    if wrong:
+        print(f"start position does not match {scene.get('start_fen')}: {wrong} (seen, expected)")
         return 1
     print("start position verified from the camera")
     print(
@@ -266,7 +276,7 @@ def live_interactive(backend: CyberwaveRobotBackend, scene: dict) -> int:
         if parts and parts[0] in ("q", "quit", "exit"):
             break
         if parts and parts[0] == "reset":
-            reset_pieces(assist, scene, geometry)
+            reset_scene_pieces(assist, scene, geometry)
             engine.board.set_fen(scene.get("start_fen") or chess.STARTING_FEN)
             print("board reset to start position")
             continue
