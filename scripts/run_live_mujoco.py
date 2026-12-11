@@ -202,7 +202,7 @@ def run_demo_sequence(controller: ClosedLoopController, assist: SimGraspAssist, 
     return results
 
 
-def live_demo(backend: CyberwaveRobotBackend, scene: dict) -> int:
+def _setup_live_session(backend: CyberwaveRobotBackend, scene: dict):
     geometry = geometry_from_scene(scene)
     # Measured from a real MuJoCo frame, see config/scene_config.json.
     homography = scene_homography(scene, geometry)
@@ -220,12 +220,83 @@ def live_demo(backend: CyberwaveRobotBackend, scene: dict) -> int:
     metrics = TrialMetrics()
     planner = Planner(geometry, limits)
     controller = ClosedLoopController(engine, backend, planner, trays, homography, metrics)
+    return geometry, assist, engine, metrics, controller
 
+
+def live_demo(backend: CyberwaveRobotBackend, scene: dict) -> int:
+    geometry, assist, _engine, metrics, controller = _setup_live_session(backend, scene)
     print("live demo, MQTT on port 8883, simulation will be stopped on exit")
     results = run_demo_sequence(controller, assist, scene, geometry)
     print(metrics.to_markdown())
     keys = ("legal", "illegal", "displaced", "stolen")
     return 0 if all(key in results and results[key].ok for key in keys) else 1
+
+
+def live_interactive(backend: CyberwaveRobotBackend, scene: dict) -> int:
+    geometry, assist, engine, metrics, controller = _setup_live_session(backend, scene)
+    print("interactive live mode, MQTT on port 8883, simulation will be stopped on exit")
+    reset_pieces(assist, scene, geometry)
+    if not controller.verify_start():
+        print("start position from the camera did not match the expected board")
+        return 1
+    print("start position verified from the camera")
+    print(
+        "Drag or cheat a piece in Cyberwave and press Enter, or type:\n"
+        "  move <from> <to>  (e.g. move e2 e4, move e4 c4)\n"
+        "  nudge <sq>        (e.g. nudge e8)\n"
+        "  remove <sq>       (e.g. remove e4)\n"
+        "  reset | quit"
+    )
+
+    def twin_on(square: str) -> str:
+        x_mm, y_mm, _z = geometry.square_center_mm(square)
+        twin_id = assist.nearest(x_mm, y_mm)
+        if twin_id is None:
+            raise ValueError(f"no piece twin tracked on {square}")
+        return twin_id
+
+    turn = 0
+    while True:
+        try:
+            raw = input("\n[turn ready] > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        parts = raw.lower().split()
+        if parts and parts[0] in ("q", "quit", "exit"):
+            break
+        if parts and parts[0] == "reset":
+            reset_pieces(assist, scene, geometry)
+            engine.board.set_fen(scene.get("start_fen") or chess.STARTING_FEN)
+            print("board reset to start position")
+            continue
+        try:
+            if parts and parts[0] == "move" and len(parts) == 3:
+                x_mm, y_mm, _z = geometry.square_center_mm(parts[2])
+                assist.move(twin_on(parts[1]), x_mm, y_mm)
+                label = f"move {parts[1]} -> {parts[2]}"
+            elif parts and parts[0] == "nudge" and len(parts) == 2:
+                kx, ky, _z = geometry.square_center_mm(parts[1])
+                assist.move(twin_on(parts[1]), kx, ky - 12.0)
+                label = f"nudge {parts[1]}"
+            elif parts and parts[0] == "remove" and len(parts) == 2:
+                assist.move(twin_on(parts[1]), 300.0, -40.0)
+                label = f"remove {parts[1]}"
+            elif not parts:
+                turn += 1
+                label = f"browser turn {turn}"
+            else:
+                print("unrecognized command; press Enter after moving in Cyberwave, or use move/nudge/remove/reset/quit")
+                continue
+        except (ValueError, KeyError) as exc:
+            print(f"error: {exc}")
+            continue
+
+        result = controller.settle_human_turn()
+        _print_turn(label, result)
+
+    print(metrics.to_markdown())
+    return 0
 
 
 def _print_turn(title: str, result) -> None:
@@ -238,9 +309,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Live MuJoCo chess arm")
     parser.add_argument("--check-motion", action="store_true", help="Park, move, read encoders, grab one frame, stop.")
     parser.add_argument("--demo", action="store_true", help="Closed-loop chess and sabotage recovery in MuJoCo.")
+    parser.add_argument("--interactive", action="store_true", help="Move or cheat pieces yourself and watch the arm respond.")
     args = parser.parse_args()
-    if args.check_motion == args.demo:
-        parser.error("choose one of --check-motion or --demo")
+    modes = sum(bool(flag) for flag in (args.check_motion, args.demo, args.interactive))
+    if modes != 1:
+        parser.error("choose one of --check-motion, --demo, or --interactive")
     _require_key()
     scene = _load_scene()
     backend = CyberwaveRobotBackend(
@@ -255,6 +328,8 @@ def main() -> int:
         backend.connect()
         if args.check_motion:
             return check_motion(backend, scene)
+        if args.interactive:
+            return live_interactive(backend, scene)
         return live_demo(backend, scene)
     finally:
         backend.close()
