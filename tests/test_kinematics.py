@@ -140,3 +140,33 @@ def test_far_point_is_unreachable_and_forward_axis_has_near_zero_pan():
     joints = solve_ik(x_mm, y_mm, 60.0)
     assert joints["1"] == pytest.approx(-4.33, abs=0.1)
     assert math.isfinite(joints["4"])
+
+
+def test_default_ramp_is_paced_eased_and_holds_at_the_keyframes():
+    from chess_arm.planner import HOLD_JAWS_S, MAX_STEP_DEG
+
+    geometry = BoardGeometry()
+    trajectory = Planner(geometry).plan_pick_place(
+        geometry.grasp_mm("e2"), geometry.grasp_mm("e4"), "e2e4"
+    )
+    poses = trajectory.poses
+    # No joint jumps more than the step limit between two samples.
+    for before, after in zip(poses, poses[1:]):
+        for name in before.joints:
+            assert abs(after.joints[name] - before.joints[name]) <= MAX_STEP_DEG + 1e-6
+    # Eased: the first sample of a long segment moves far less than the middle.
+    first = abs(poses[1].joints["1"] - poses[0].joints["1"])
+    assert first < MAX_STEP_DEG * 0.5 or poses[1].label.endswith("approach")
+    # Jaws get a dwell, and the arm only calls itself clear after the retreat.
+    grasp = next(pose for pose in poses if pose.event == "grasp")
+    release = next(pose for pose in poses if pose.event == "release")
+    assert grasp.hold_s == HOLD_JAWS_S and release.hold_s == HOLD_JAWS_S
+    assert [pose.event for pose in poses if pose.event] == ["grasp", "release", "clear"]
+    assert poses[-1].event == "clear" and poses[-1].label.endswith("retreat")
+
+
+def test_fixed_ramp_steps_are_still_available():
+    geometry = BoardGeometry()
+    planner = Planner(geometry, ramp_steps=2)
+    trajectory = planner.plan_pick_place(geometry.grasp_mm("e2"), geometry.grasp_mm("e4"), "e2e4")
+    assert len(trajectory.poses) == 1 + 2 * (len(trajectory.keyframes) - 1)

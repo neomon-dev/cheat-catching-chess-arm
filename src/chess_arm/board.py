@@ -190,7 +190,7 @@ class BoardGeometry:
 
 
 DEFAULT_GRASP_ABOVE_SURFACE_MM = 15.0
-DEFAULT_TRANSIT_ABOVE_SURFACE_MM = 55.0
+DEFAULT_TRANSIT_ABOVE_SURFACE_MM = 75.0
 
 
 def piece_base_z_m(scene: dict) -> float:
@@ -209,7 +209,11 @@ def geometry_from_scene(scene: dict) -> BoardGeometry:
     pan_x, pan_y = board["pan_axis_xy_m"]
     # The refined scene has a 4 mm board slab. Grasp/transit heights are
     # measured above the table (z=0), so lift them by the board top so the
-    # gripper meets the piece at the same point on its grip band.
+    # gripper meets the piece at the same point on its grip band. Transit is
+    # 75 mm above the board: the king is 42 mm tall and the fingertips reach
+    # below the tool point, so the old 55 mm swept the tall pieces' heads.
+    # Every one of the 64 squares and the tray slots stays inside the URDF
+    # stops at this height (tests/test_kinematics.py checks it).
     surface_z_mm = float(board.get("top_surface_z_m", 0.0)) * 1000.0
     return BoardGeometry(
         pitch_mm=float(board["square_pitch_mm"]),

@@ -402,30 +402,62 @@ def _assist(client):
     )
 
 
-def test_grasp_assist_carries_the_nearest_piece_to_the_release_point():
+def test_grasp_assist_parks_the_piece_at_grasp_and_places_it_only_once_the_arm_is_clear():
     client = _FakeClient()
     assist = _assist(client)
     assist.on_event("grasp", 34.0, -141.0)
     assert assist.held == "pawn"
+    # Gripped: out of the scene on the table's parking bay, not left under the jaws.
+    assert [e for e in client.log if e[0] == "teleport"] == [("teleport", "pawn", 0.35, 0.15, 0.0018)]
+    client.log.clear()
     assist.on_event("release", 33.3, -190.6)
     assert assist.held is None
-    teleports = [entry for entry in client.log if entry[0] == "teleport"]
-    assert teleports == [("teleport", "pawn", 0.0333, -0.1906, 0.0043)]
+    # Jaws just opened around the square: nothing is dropped into them.
+    assert client.log == []
+    assist.on_event("clear", 33.3, -190.6)
+    assert [e for e in client.log if e[0] == "teleport"] == [("teleport", "pawn", 0.0333, -0.1906, 0.0043)]
+    # No REST edit_position while the arm moves; it is written after parking.
+    assert not [e for e in client.log if e[0] == "edit"]
     assert assist.positions["pawn"] == (33.3, -190.6)
 
 
-def test_grasp_assist_uses_table_height_off_the_board_and_ignores_empty_grasps():
+def test_grasp_assist_uses_table_and_felt_heights_off_the_board_and_ignores_empty_grasps():
+    from chess_arm.robot import SimGraspAssist
+
     client = _FakeClient()
-    assist = _assist(client)
+    assist = SimGraspAssist(
+        client,
+        {"pawn": (33.3, -140.6), "spare": (-101.2, -119.1)},
+        on_board=lambda x, y: -79.2 <= x <= 120.8 and -303.1 <= y <= -103.1,
+        board_z_m=0.0043,
+        table_z_m=0.0018,
+        settle_s=0.0,
+        felt_z_m=0.0024,
+        felt_rects_mm=((131.8, 180.0, -273.0, -105.0),),
+    )
     assist.on_event("grasp", 300.0, 0.0)
     assert assist.held is None
     assist.on_event("release", 0.0, 0.0)
+    assist.on_event("clear", 0.0, 0.0)
     assert client.log == []
     assist.on_event("grasp", -101.0, -119.0)
     assist.on_event("release", 33.3, -190.6)
+    assist.on_event("clear", 33.3, -190.6)
     assert any(e[0] == "teleport" and e[1] == "spare" and np.allclose(e[2:], (0.0333, -0.1906, 0.0043)) for e in client.log)
-    assist.move("pawn", 142.8, -119.1)
-    assert ("teleport", "pawn", 0.1428, -0.1191, 0.0018) in client.log
+    assist.move("pawn", 142.8, -119.1)  # graveyard felt
+    assert ("teleport", "pawn", 0.1428, -0.1191, 0.0024) in client.log
+    assist.move("pawn", 300.0, -40.0)  # bare table
+    assert ("teleport", "pawn", 0.3, -0.04, 0.0018) in client.log
+
+
+def test_recover_gives_a_carried_piece_back_to_its_tracked_square():
+    client = _FakeClient()
+    assist = _assist(client)
+    assist.on_event("grasp", 34.0, -141.0)
+    client.log.clear()
+    assist.recover()
+    assert assist.held is None
+    assert client.log == [("teleport", "pawn", 0.0333, -0.1406, 0.0043)]
 
 
 class _RotationTeleportApi(_FakeTeleportApi):
@@ -442,6 +474,7 @@ def test_settle_recent_stands_every_tracked_piece_upright_after_a_trajectory():
     assist.begin_trajectory()
     assist.on_event("grasp", 34.0, -141.0)
     assist.on_event("release", 33.3, -190.6)
+    assist.on_event("clear", 33.3, -190.6)
     client.log.clear()
 
     assist.settle_recent()
@@ -460,3 +493,58 @@ def test_settle_recent_stands_every_tracked_piece_upright_after_a_trajectory():
     client.log.clear()
     assist.settle_recent()
     assert client.log == []
+
+
+class _BatchJoints(_DictJoints):
+    """SDK 0.7 shape: ``set({joint: value}, degrees=True)`` is one message."""
+
+    def set(self, values, position=None, degrees=False, **kwargs):
+        if isinstance(values, dict):
+            self.calls.append({"batch": dict(values), "degrees": degrees})
+            for name, value in values.items():
+                self.state[name] = math.radians(value) if degrees else value
+        else:
+            super().set(values, position, degrees=degrees)
+
+
+def _two_pose_trajectory():
+    a = Pose({str(i): 0.0 for i in range(1, 7)}, 0.0, 0.0, 10.0, "a", hold_s=0.2)
+    b = Pose({str(i): 10.0 for i in range(1, 7)}, 0.0, 0.0, 10.0, "b", event="grasp")
+    return Trajectory([a, b], [a, b], "two")
+
+
+def test_execute_sends_one_batched_message_per_pose_and_paces_them(monkeypatch):
+    joints = _BatchJoints()
+    robot = _Robot(joints)
+    robot.joints_calibration_holder = _Calibration()
+    backend = CyberwaveRobotBackend(client=_Client(robot), robot=robot, step_s=0.05)
+    sleeps = []
+    monkeypatch.setattr("chess_arm.robot.time.sleep", sleeps.append)
+    backend.execute(_two_pose_trajectory())
+    batches = [call for call in joints.calls if "batch" in call]
+    assert len(batches) == 2 and len(joints.calls) == 2
+    assert set(batches[0]["batch"]) == {"_1", "_2", "_3", "_4", "_5", "_6"} or set(batches[0]["batch"]) == {"1", "2", "3", "4", "5", "6"}
+    assert all(call["degrees"] is True for call in batches)
+    # One pace step after each message plus the first pose's dwell.
+    assert sleeps.count(0.05) == 2 and 0.2 in sleeps
+
+
+def test_execute_falls_back_to_per_joint_sets_for_an_sdk_without_the_mapping_form():
+    joints = _PerJointJoints()
+    robot = _Robot(joints)
+    backend = CyberwaveRobotBackend(client=_Client(robot), robot=robot, step_s=0.0)
+    backend.execute(_two_pose_trajectory())
+    assert len(joints.calls) == 12
+    assert backend._batch_joints is False
+
+
+def test_move_glides_from_the_last_commanded_pose_in_small_steps(monkeypatch):
+    joints = _BatchJoints()
+    robot = _Robot(joints)
+    backend = CyberwaveRobotBackend(client=_Client(robot), robot=robot, step_s=0.05)
+    monkeypatch.setattr("chess_arm.robot.time.sleep", lambda s: None)
+    backend._last_command = {str(i): 0.0 for i in range(1, 7)}
+    backend.move_joints({str(i): 30.0 for i in range(1, 7)}, verify=False)
+    values = [call["batch"][backend.name_map["1"]] for call in joints.calls]
+    assert values[-1] == pytest.approx(30.0) and len(values) > 10
+    assert all(0 <= b - a <= 3.5 + 1e-6 for a, b in zip([0.0] + values, values))

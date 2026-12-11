@@ -115,7 +115,9 @@ def test_scene_board_top_lifts_grasp_and_transit():
     assert top_mm == pytest.approx(4.0)
     assert geometry.origin_z_mm == pytest.approx(top_mm)
     assert geometry.grasp_z_mm == pytest.approx(15.0 + top_mm)
-    assert geometry.transit_z_mm == pytest.approx(55.0 + top_mm)
+    # Travel clears the tallest piece (king, 42 mm on a 4 mm board) by well over
+    # a fingertip's depth; 55 mm above the board swept the king's head.
+    assert geometry.transit_z_mm == pytest.approx(75.0 + top_mm)
     assert piece_base_z_m(scene) == pytest.approx(0.0043)
     # Grasp sits inside the 18 mm grip band (5-20 mm above the piece base).
     grip_low = piece_base_z_m(scene) * 1000.0 + 5.0

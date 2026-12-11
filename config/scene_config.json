@@ -429,7 +429,28 @@
  "table": {
   "piece_rest_z_m": 0.0018,
   "top_surface_z_m": 0.0015,
-  "note": "oak tabletop 0.95 x 0.80 m, top at z=0.0015 m; pieces resting on the table sit at z=0.0018 m"
+  "note": "oak tabletop 0.95 x 0.80 m, top at z=0.0015 m; pieces resting on the table sit at z=0.0018 m",
+  "felt_top_z_m": 0.0021,
+  "piece_rest_on_felt_z_m": 0.0024,
+  "felt_rects_mm": [
+   [
+    131.8,
+    180.0,
+    -273.0,
+    -105.0
+   ],
+   [
+    -139.0,
+    -90.5,
+    -273.0,
+    -105.0
+   ]
+  ],
+  "hold_bay_mm": [
+   350.0,
+   150.0
+  ],
+  "felt_note": "capture graveyard (+x) and spare tray (-x) felt panels sit 0.6 mm above the table top (props_felt), so pieces resting there need z=0.0024, not 0.0018; hold_bay_mm is the on-table parking spot (outside the overhead view) where the grasp assist keeps a gripped piece while the arm carries it"
  },
  "prop_twin_ids": {
   "board_trim": "1fdae4bf-4c2e-4384-9dab-0b8691b5277b",

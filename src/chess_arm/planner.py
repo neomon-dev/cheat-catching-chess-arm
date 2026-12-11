@@ -6,6 +6,15 @@ space. The solver's angles are kept as-is; a solution outside the usable
 window raises :class:`~chess_arm.kinematics.JointLimitError` instead of
 being quietly clamped. The robot backend still clamps at command time.
 
+The ramp is paced for a soft position servo (the MuJoCo SO-101 actuators
+are ``kp=50`` with a 3.5 N·m cap): each segment gets enough samples that no
+joint moves more than :data:`MAX_STEP_DEG` per sample, with a smoothstep
+ease so the arm starts and stops gently, and the keyframes carry a short
+``hold_s`` dwell so the arm has actually arrived (and the jaws have
+actually closed or opened) before the next segment or the grasp assist
+acts. The final ``retreat`` keyframe carries a ``clear`` event: the arm
+is back at transit height, clear of the board.
+
 Gripper angles follow the SO-101 tutorial: 0° is fully shut and higher
 is more open. Chess pieces are closed to 12°, not 0°, so the jaws do not
 bottom out on the wood.
@@ -13,6 +22,7 @@ bottom out on the wood.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import chess
@@ -30,6 +40,16 @@ from chess_arm.kinematics import (
 GRIPPER_OPEN_DEG = 50.0
 GRIPPER_SHUT_DEG = 12.0
 
+# Pacing. ``MAX_STEP_DEG`` is the largest joint change between two samples
+# (the backend sends one sample every ``step_s`` seconds, 20 Hz by default,
+# so 3.5 degrees per sample peaks at 70 degrees per second).
+MAX_STEP_DEG = 3.5
+MIN_SEGMENT_STEPS = 3
+# Dwell after a keyframe so the soft servo arrives before the next move.
+HOLD_TRAVEL_S = 0.1
+HOLD_SETTLE_S = 0.3
+HOLD_JAWS_S = 0.6
+
 
 class TrayEmptyError(RuntimeError):
     """A graveyard slot or a spare piece the plan needs is not available."""
@@ -43,9 +63,12 @@ class Pose:
     z_mm: float
     label: str
     event: str | None = None
+    hold_s: float = 0.0
 
     def copy(self) -> "Pose":
-        return Pose(dict(self.joints), self.x_mm, self.y_mm, self.z_mm, self.label, self.event)
+        return Pose(
+            dict(self.joints), self.x_mm, self.y_mm, self.z_mm, self.label, self.event, self.hold_s
+        )
 
 
 @dataclass
@@ -139,13 +162,27 @@ class Planner:
         geometry: BoardGeometry,
         limits: JointLimits | None = None,
         *,
-        ramp_steps: int = 4,
+        ramp_steps: int | None = None,
+        max_step_deg: float = MAX_STEP_DEG,
     ) -> None:
-        if ramp_steps < 1:
+        """``ramp_steps`` fixes the samples per segment (linear, no easing).
+
+        Left as ``None`` (the default) each segment is sampled by distance:
+        at most ``max_step_deg`` per joint per sample, eased at both ends.
+        """
+        if ramp_steps is not None and ramp_steps < 1:
             raise ValueError("ramp_steps must be at least 1")
+        if max_step_deg <= 0:
+            raise ValueError("max_step_deg must be positive")
         self.geometry = geometry
         self.limits = limits or so101_simulation_limits()
         self.ramp_steps = ramp_steps
+        self.max_step_deg = max_step_deg
+
+    def _ramp(self, frames: list[Pose]) -> list[Pose]:
+        if self.ramp_steps is not None:
+            return ramp(frames, self.ramp_steps)
+        return ramp(frames, max_step_deg=self.max_step_deg, ease=True)
 
     def plan_pick_place(
         self,
@@ -154,7 +191,7 @@ class Planner:
         description: str,
     ) -> Trajectory:
         frames = self._keyframes(pick_mm, place_mm, description)
-        return Trajectory(frames, ramp(frames, self.ramp_steps), description)
+        return Trajectory(frames, self._ramp(frames), description)
 
     def plan_sequence(
         self,
@@ -167,7 +204,7 @@ class Planner:
             descriptions.append(description)
         if not frames:
             raise ValueError("plan_sequence needs at least one transfer")
-        return Trajectory(frames, ramp(frames, self.ramp_steps), " ; ".join(descriptions))
+        return Trajectory(frames, self._ramp(frames), " ; ".join(descriptions))
 
     def plan_chess_move(
         self,
@@ -274,14 +311,20 @@ class Planner:
         dx, dy, dz = place_mm
         transit = self.geometry.transit_z_mm
         return [
-            self._pose(px, py, transit, GRIPPER_OPEN_DEG, f"{label}: approach"),
-            self._pose(px, py, pz, GRIPPER_OPEN_DEG, f"{label}: descend"),
-            self._pose(px, py, pz, GRIPPER_SHUT_DEG, f"{label}: grasp", event="grasp"),
-            self._pose(px, py, transit, GRIPPER_SHUT_DEG, f"{label}: lift"),
-            self._pose(dx, dy, transit, GRIPPER_SHUT_DEG, f"{label}: carry"),
-            self._pose(dx, dy, dz, GRIPPER_SHUT_DEG, f"{label}: lower"),
-            self._pose(dx, dy, dz, GRIPPER_OPEN_DEG, f"{label}: release", event="release"),
-            self._pose(dx, dy, transit, GRIPPER_OPEN_DEG, f"{label}: retreat"),
+            self._pose(px, py, transit, GRIPPER_OPEN_DEG, f"{label}: approach", hold_s=HOLD_TRAVEL_S),
+            self._pose(px, py, pz, GRIPPER_OPEN_DEG, f"{label}: descend", hold_s=HOLD_SETTLE_S),
+            self._pose(
+                px, py, pz, GRIPPER_SHUT_DEG, f"{label}: grasp", event="grasp", hold_s=HOLD_JAWS_S
+            ),
+            self._pose(px, py, transit, GRIPPER_SHUT_DEG, f"{label}: lift", hold_s=HOLD_TRAVEL_S),
+            self._pose(dx, dy, transit, GRIPPER_SHUT_DEG, f"{label}: carry", hold_s=HOLD_TRAVEL_S),
+            self._pose(dx, dy, dz, GRIPPER_SHUT_DEG, f"{label}: lower", hold_s=HOLD_SETTLE_S),
+            self._pose(
+                dx, dy, dz, GRIPPER_OPEN_DEG, f"{label}: release", event="release", hold_s=HOLD_JAWS_S
+            ),
+            self._pose(
+                dx, dy, transit, GRIPPER_OPEN_DEG, f"{label}: retreat", event="clear", hold_s=HOLD_SETTLE_S
+            ),
         ]
 
     def _pose(
@@ -292,32 +335,53 @@ class Planner:
         gripper_deg: float,
         label: str,
         event: str | None = None,
+        hold_s: float = 0.0,
     ) -> Pose:
         arm = solve_ik_checked(x_mm, y_mm, z_mm, self.limits)
         joints = {**arm, "6": gripper_deg}
         bad = self.limits.violations(joints)
         if bad:
             raise JointLimitError(f"gripper or wrist outside limits at {label}: {bad}")
-        return Pose(joints, x_mm, y_mm, z_mm, label, event)
+        return Pose(joints, x_mm, y_mm, z_mm, label, event, hold_s)
 
 
-def ramp(keyframes: list[Pose], steps: int) -> list[Pose]:
-    """Linear joint-space steps from one keyframe to the next.
+def ramp(
+    keyframes: list[Pose],
+    steps: int | None = None,
+    *,
+    max_step_deg: float | None = None,
+    ease: bool = False,
+) -> list[Pose]:
+    """Joint-space samples from one keyframe to the next.
 
-    The event tag stays on the keyframe itself, which is the last sample
-    of each segment, so a grasp fires at the closed pose and not halfway
-    through the close.
+    With ``steps`` every segment gets exactly that many samples. With
+    ``max_step_deg`` a segment gets as many samples as its largest joint
+    move needs (at least :data:`MIN_SEGMENT_STEPS`), so a long swing is
+    slow-and-smooth and a short nudge is not padded. ``ease`` applies a
+    smoothstep to the blend so each segment starts and ends at rest.
+
+    The event and the ``hold_s`` dwell stay on the keyframe itself, which is
+    the last sample of each segment, so a grasp fires at the closed pose and
+    not halfway through the close.
     """
-    if steps < 1:
+    if steps is None and max_step_deg is None:
+        raise ValueError("ramp needs steps or max_step_deg")
+    if steps is not None and steps < 1:
         raise ValueError("steps must be at least 1")
+    if max_step_deg is not None and max_step_deg <= 0:
+        raise ValueError("max_step_deg must be positive")
     if not keyframes:
         return []
     poses: list[Pose] = [keyframes[0].copy()]
     for index in range(1, len(keyframes)):
         start = keyframes[index - 1]
         end = keyframes[index]
-        for sample in range(1, steps + 1):
-            blend = sample / steps
+        count = steps if steps is not None else segment_steps(start.joints, end.joints, max_step_deg)
+        for sample in range(1, count + 1):
+            blend = sample / count
+            if ease:
+                blend = blend * blend * (3.0 - 2.0 * blend)
+            last = sample == count
             joints = {
                 name: start.joints[name] + blend * (end.joints[name] - start.joints[name])
                 for name in CANONICAL_JOINTS
@@ -329,11 +393,54 @@ def ramp(keyframes: list[Pose], steps: int) -> list[Pose]:
                     x_mm=start.x_mm + blend * (end.x_mm - start.x_mm),
                     y_mm=start.y_mm + blend * (end.y_mm - start.y_mm),
                     z_mm=start.z_mm + blend * (end.z_mm - start.z_mm),
-                    label=end.label if sample == steps else f"{end.label} ({sample}/{steps})",
-                    event=end.event if sample == steps else None,
+                    label=end.label if last else f"{end.label} ({sample}/{count})",
+                    event=end.event if last else None,
+                    hold_s=end.hold_s if last else 0.0,
                 )
             )
     return poses
+
+
+def segment_steps(
+    start: dict[str, float],
+    end: dict[str, float],
+    max_step_deg: float,
+    *,
+    ease: bool = True,
+) -> int:
+    """Samples a move needs so no joint exceeds ``max_step_deg`` per sample.
+
+    A smoothstep peaks at 1.5 times the average rate, so eased segments get
+    that many more samples to keep the same peak step.
+    """
+    delta = max(
+        (abs(end[name] - start[name]) for name in CANONICAL_JOINTS if name in start and name in end),
+        default=0.0,
+    )
+    peak = 1.5 if ease else 1.0
+    return max(MIN_SEGMENT_STEPS, math.ceil(peak * delta / max_step_deg))
+
+
+def glide_path(
+    start: dict[str, float],
+    end: dict[str, float],
+    max_step_deg: float = MAX_STEP_DEG,
+) -> list[dict[str, float]]:
+    """Eased joint samples from ``start`` (excluded) to ``end`` (included)."""
+    if all(abs(end[name] - start[name]) < 0.25 for name in end if name in start):
+        return []
+    count = segment_steps(start, end, max_step_deg)
+    path: list[dict[str, float]] = []
+    for sample in range(1, count + 1):
+        blend = sample / count
+        blend = blend * blend * (3.0 - 2.0 * blend)
+        path.append(
+            {
+                name: (start[name] + blend * (end[name] - start[name])) if name in start else end[name]
+                for name in end
+            }
+        )
+    return path
 
 
 def placed_squares(board: chess.Board, move: chess.Move) -> list[str]:

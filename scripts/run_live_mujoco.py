@@ -106,13 +106,17 @@ def build_grasp_assist(backend: CyberwaveRobotBackend, scene: dict, geometry) ->
     def on_board(x_mm: float, y_mm: float) -> bool:
         return left <= x_mm <= right and far <= y_mm <= near
 
+    table = scene.get("table", {})
     return SimGraspAssist(
         backend.client,
         positions,
         on_board=on_board,
         board_z_m=piece_base_z_m(scene),
-        table_z_m=float(scene.get("table", {}).get("piece_rest_z_m", 0.0018)),
+        table_z_m=float(table.get("piece_rest_z_m", 0.0018)),
         settle_s=PIECE_SETTLE_S,
+        felt_z_m=table.get("piece_rest_on_felt_z_m"),
+        felt_rects_mm=tuple(tuple(float(v) for v in rect) for rect in table.get("felt_rects_mm", ())),
+        hold_bay_mm=tuple(table.get("hold_bay_mm", (350.0, 150.0))),
     )
 
 

@@ -14,10 +14,12 @@ tutorial:
 
 * ``Cyberwave()``, ``cw.twin(...)``, ``cw.affect("simulation")``
 * ``controllable_joint_names(robot)`` or ``robot.get_controllable_joint_names()``
-* ``robot.joints.set(name, angle, degrees=True)`` — degrees are opt-in
-  because the tutorial's SDK takes radians by default, while the uploaded
-  ``JointController.set`` defaults ``degrees=True``. Passing it explicitly
-  matches both.
+* ``robot.joints.set({name: angle, ...}, degrees=True)`` — one MQTT message
+  for the whole pose (SDK 0.7 ``JointsHandle.set`` takes a mapping). Older
+  SDKs only take ``set(name, angle, degrees=True)``; the backend falls back
+  to one call per joint when the mapping form is refused. Degrees are
+  opt-in because the SDK takes radians by default; passing ``degrees=True``
+  explicitly is correct on both.
 * ``robot.joints.calibration.get(robot_type="follower")`` (tutorial) or
   ``robot.get_calibration(robot_type="follower")`` (uploaded twin)
 * encoder readback via ``joints.get()`` when that returns a radian dict
@@ -54,7 +56,7 @@ from chess_arm.kinematics import (
     limits_from_calibration_dict,
     so101_simulation_limits,
 )
-from chess_arm.planner import Spare, Trajectory
+from chess_arm.planner import MAX_STEP_DEG, Spare, Trajectory, glide_path
 from chess_arm.vision import Sprite, SyntheticOverheadCamera
 
 GRASP_RADIUS_MM = 12.0
@@ -398,6 +400,8 @@ class CyberwaveRobotBackend:
         robot: Any = None,
         limits: JointLimits | None = None,
         encoder_tolerance_deg: float = 5.0,
+        step_s: float = 0.05,
+        max_step_deg: float = MAX_STEP_DEG,
     ) -> None:
         if runtime_mode not in ("simulation", "sim", "mujoco", "playground", "live", "real-world"):
             raise ValueError(f"unsupported runtime mode {runtime_mode!r}")
@@ -407,6 +411,14 @@ class CyberwaveRobotBackend:
         self.environment_id = environment_id
         self.runtime_mode = runtime_mode
         self.encoder_tolerance_deg = encoder_tolerance_deg
+        # Real-time playback: one joint message every ``step_s`` seconds (20 Hz)
+        # and no joint moves more than ``max_step_deg`` per message when the
+        # backend glides between poses. ``step_s=0`` sends as fast as it can
+        # (fake clients in tests).
+        self.step_s = step_s
+        self.max_step_deg = max_step_deg
+        self._batch_joints = True
+        self._last_command: dict[str, float] | None = None
         self._client = client
         self._robot = robot
         self._camera: Any = None
@@ -466,6 +478,8 @@ class CyberwaveRobotBackend:
             if self.runtime_mode in ("simulation", "sim", "mujoco"):
                 self._park_rest_pose()
                 self._ensure_simulation_active(env_id)
+                # MuJoCo spawns the arm from the stored (parked) joint state.
+                self._last_command = {k: float(v) for k, v in PARKED_POSE_DEG.items()}
             try:
                 self._client.affect(self.runtime_mode, environment_id=env_id)
             except TypeError:
@@ -488,16 +502,21 @@ class CyberwaveRobotBackend:
         if self._owns_client and self.runtime_mode in ("simulation", "sim", "mujoco"):
             self._install_shutdown_hooks()
 
-    def move_joints(self, joints_deg: dict[str, float], *, verify: bool = True) -> None:
-        """Command a pose in canonical degrees and, by default, read the encoders back."""
+    def move_joints(
+        self, joints_deg: dict[str, float], *, verify: bool = True, glide: bool = True
+    ) -> None:
+        """Command a pose in canonical degrees and, by default, read the encoders back.
+
+        When the arm's last commanded pose is known the move glides there in
+        eased, paced steps instead of one jump: a single set-point step makes
+        the soft MuJoCo servo whip the arm across the board.
+        """
         if self._robot is None:
             raise RuntimeError("CyberwaveRobotBackend.connect() has not been called")
         commanded = self.limits.clamp(joints_deg)
-        for name in CANONICAL_JOINTS:
-            if name not in commanded:
-                continue
-            sdk_name = self.name_map.get(name, name)
-            self._robot.joints.set(sdk_name, float(commanded[name]), degrees=True)
+        if glide:
+            self._glide_to(commanded)
+        self._send(commanded)
         if verify:
             self._require_encoders({name: commanded[name] for name in commanded if name in CANONICAL_JOINTS})
 
@@ -505,30 +524,76 @@ class CyberwaveRobotBackend:
         """Swing the arm off to +x so it is not under the overhead camera."""
         self.move_joints(PARKED_POSE_DEG)
 
+    def _send(self, commanded: dict[str, float]) -> None:
+        """Publish one pose: a single batched MQTT message, then wait one step.
+
+        ``robot.joints.set`` with a ``{joint: degrees}`` mapping is one
+        message; calling it once per joint was six resolves and six
+        publishes per sample. The per-joint form is only the fallback for
+        SDKs that refuse the mapping.
+        """
+        # degrees=True is required: the SDK treats a bare number as radians,
+        # so 30 degrees would go out as 30 radians.
+        named = {
+            self.name_map.get(name, name): float(commanded[name])
+            for name in CANONICAL_JOINTS
+            if name in commanded
+        }
+        sent = False
+        if self._batch_joints:
+            try:
+                self._robot.joints.set(named, degrees=True)
+                sent = True
+            except TypeError:
+                self._batch_joints = False
+        if not sent:
+            for sdk_name, degrees in named.items():
+                self._robot.joints.set(sdk_name, degrees, degrees=True)
+        self._last_command = {**(self._last_command or {}), **{k: float(v) for k, v in commanded.items()}}
+        if self.step_s > 0:
+            time.sleep(self.step_s)
+
+    def _glide_to(self, target: dict[str, float]) -> None:
+        """Eased, paced path from the last commanded pose to ``target`` (excluded)."""
+        if self._last_command is None or self.step_s <= 0:
+            return
+        start = {name: self._last_command[name] for name in target if name in self._last_command}
+        for sample in glide_path(start, target, self.max_step_deg)[:-1]:
+            self._send(sample)
+
     def execute(self, trajectory: Trajectory) -> None:
         if self._robot is None:
             raise RuntimeError("CyberwaveRobotBackend.connect() has not been called")
-        if self.grasp_assist is not None and hasattr(self.grasp_assist, "begin_trajectory"):
-            self.grasp_assist.begin_trajectory()
+        assist = self.grasp_assist
+        if assist is not None and hasattr(assist, "begin_trajectory"):
+            assist.begin_trajectory()
         last: dict[str, float] | None = None
-        for pose in trajectory.poses:
-            commanded = self.limits.clamp(pose.joints)
-            for name in CANONICAL_JOINTS:
-                sdk_name = self.name_map.get(name, name)
-                # degrees=True is required: the tutorial SDK treats a bare
-                # number as radians, so 30 degrees would go out as 30 radians.
-                self._robot.joints.set(sdk_name, float(commanded[name]), degrees=True)
-            last = commanded
-            if pose.event is not None:
-                self._require_encoders(commanded)
-                if self.grasp_assist is not None:
-                    self.grasp_assist.on_event(pose.event, pose.x_mm, pose.y_mm)
-        if last is not None:
-            self._require_encoders(last)
-        if self.grasp_assist is not None and hasattr(self.grasp_assist, "settle_recent"):
+        try:
+            if trajectory.poses:
+                # Lead in from wherever the arm is. The first keyframe is the
+                # approach hover; jumping straight there from the parked pose
+                # is one huge set-point step.
+                self._glide_to(self.limits.clamp(trajectory.poses[0].joints))
+            for pose in trajectory.poses:
+                commanded = self.limits.clamp(pose.joints)
+                self._send(commanded)
+                last = commanded
+                if pose.hold_s > 0 and self.step_s > 0:
+                    time.sleep(pose.hold_s)
+                if pose.event is not None:
+                    self._require_encoders(commanded)
+                    if assist is not None:
+                        assist.on_event(pose.event, pose.x_mm, pose.y_mm)
+            if last is not None:
+                self._require_encoders(last)
+        except BaseException:
+            if assist is not None and hasattr(assist, "recover"):
+                assist.recover()
+            raise
+        if assist is not None and hasattr(assist, "settle_recent"):
             if self.park_before_capture:
                 self.park()
-            self.grasp_assist.settle_recent()
+            assist.settle_recent()
 
     def capture_frame(self) -> np.ndarray:
         """One overhead frame as RGB, taken from the parked pose.
@@ -854,18 +919,40 @@ def _grab_sim_frame_with_retry(
 
 
 class SimGraspAssist:
-    """Carry the grasped chess piece twin in MuJoCo.
+    """Carry the grasped chess piece twin in MuJoCo, without touching the gripper.
 
     The SO-101 jaws and a 22 g piece are not a reliable physical grasp in
-    MuJoCo, so in simulation the piece nearest a ``grasp`` event is
-    attached to the gripper and set down, where the ``release`` event
-    happens, with the simulation teleport API
+    MuJoCo, so in simulation the piece nearest a ``grasp`` event is carried
+    by the simulation teleport API
     (``twins.api.src_app_api_twins_teleport_twin_in_simulation``).
-    ``edit_position`` only rewrites the stored placement, which a running
-    MuJoCo does not pick up; it is still written so the next run starts from
-    the same layout. Human sabotage in the demo goes through
-    :meth:`move` so the assist always knows where every piece twin is.
-    Coordinates are world millimetres; ``z`` arguments are metres.
+
+    The teleports are timed so they never put a piece into, or leave it
+    beside, a moving or closing gripper:
+
+    * ``grasp`` (jaws closed and dwelt): the piece is lifted out of the
+      scene to a parking bay on the table, off the board and out of the
+      overhead view, so the closed jaws cannot drag it, squeeze it out or
+      tip it as the arm lifts, and nothing is left behind on the source
+      square.
+    * ``release`` (jaws open): nothing is teleported; the arm is still
+      around the square.
+    * ``clear`` (arm back at transit height): the piece is stood upright on
+      the destination square at its exact resting height, with no jaw near.
+
+    No ``edit_position`` (REST, and a Cyberwave UI toast) and no sleep happen
+    while the arm is moving; the stored placement is written once, in
+    :meth:`settle_recent`, after the arm has parked. ``edit_position`` only
+    rewrites the stored placement, which a running MuJoCo does not pick up;
+    it is still written so the next run starts from the same layout. Human
+    sabotage in the demo goes through :meth:`move` so the assist always
+    knows where every piece twin is. Coordinates are world millimetres;
+    ``z`` arguments are metres.
+
+    Every piece twin shares one origin convention (base centre), so the
+    resting ``z`` is a function of what is underneath: the playing surface
+    (``board_z_m``), a tray's felt (``felt_z_m`` inside ``felt_rects_mm``),
+    or the table (``table_z_m``). Each is 0.3 mm above the surface so a
+    teleported piece settles instead of starting inside it.
     """
 
     def __init__(
@@ -878,20 +965,47 @@ class SimGraspAssist:
         table_z_m: float,
         capture_radius_mm: float = 14.0,
         settle_s: float = 1.5,
+        felt_z_m: float | None = None,
+        felt_rects_mm: tuple[tuple[float, float, float, float], ...] = (),
+        hold_bay_mm: tuple[float, float] = (350.0, 150.0),
     ) -> None:
         self.client = client
         self.positions = {str(k): (float(v[0]), float(v[1])) for k, v in positions_mm.items()}
         self.on_board = on_board
         self.board_z_m = board_z_m
         self.table_z_m = table_z_m
+        self.felt_z_m = felt_z_m
+        self.felt_rects_mm = tuple(felt_rects_mm)
+        self.hold_bay_mm = (float(hold_bay_mm[0]), float(hold_bay_mm[1]))
         self.capture_radius_mm = capture_radius_mm
         self.settle_s = settle_s
         self.held: str | None = None
         self.log: list[str] = []
         self._recent: list[tuple[str, float, float]] = []
+        self._pending: tuple[str, float, float] | None = None
 
     def surface_z(self, x_mm: float, y_mm: float) -> float:
-        return self.board_z_m if self.on_board(x_mm, y_mm) else self.table_z_m
+        if self.on_board(x_mm, y_mm):
+            return self.board_z_m
+        if self.felt_z_m is not None:
+            for x0, x1, y0, y1 in self.felt_rects_mm:
+                if x0 <= x_mm <= x1 and y0 <= y_mm <= y1:
+                    return self.felt_z_m
+        return self.table_z_m
+
+    def _teleport(self, twin_id: str, x_mm: float, y_mm: float, z_m: float) -> None:
+        """Stand ``twin_id`` upright at the point, in the running simulation only."""
+        api = getattr(getattr(self.client, "twins", None), "api", None)
+        teleport = getattr(api, "src_app_api_twins_teleport_twin_in_simulation", None)
+        if teleport is None:
+            return
+        teleport(
+            str(twin_id),
+            {
+                "position": {"x": x_mm / 1000.0, "y": y_mm / 1000.0, "z": z_m},
+                "rotation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+            },
+        )
 
     def move(
         self,
@@ -902,28 +1016,18 @@ class SimGraspAssist:
         *,
         teleport_only: bool = False,
     ) -> None:
-        """Place a piece twin upright at ``(x_mm, y_mm)``.
+        """Place a piece twin upright at ``(x_mm, y_mm)`` and let it come to rest.
 
         ``teleport_only`` skips the stored-placement ``edit_position`` write,
         for re-settling pieces whose stored placement is already correct.
         """
         z = self.surface_z(x_mm, y_mm) if z_m is None else z_m
         twin_id = str(twin_id)
-        x_m, y_m = x_mm / 1000.0, y_mm / 1000.0
-        api = getattr(getattr(self.client, "twins", None), "api", None)
-        teleport = getattr(api, "src_app_api_twins_teleport_twin_in_simulation", None)
-        if teleport is not None:
-            teleport(
-                twin_id,
-                {
-                    "position": {"x": x_m, "y": y_m, "z": z},
-                    "rotation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
-                },
-            )
+        self._teleport(twin_id, x_mm, y_mm, z)
         if not teleport_only:
             # Stored placement, used when the next simulation starts.
-            self.client.twin(twin_id=twin_id).edit_position(x=x_m, y=y_m, z=z)
-        self.positions[str(twin_id)] = (float(x_mm), float(y_mm))
+            self.client.twin(twin_id=twin_id).edit_position(x=x_mm / 1000.0, y=y_mm / 1000.0, z=z)
+        self.positions[twin_id] = (float(x_mm), float(y_mm))
         if self.settle_s > 0:
             time.sleep(self.settle_s)
 
@@ -939,33 +1043,56 @@ class SimGraspAssist:
         if event == "grasp":
             self.held = self.nearest(x_mm, y_mm)
             self.log.append(f"grasp at ({x_mm:.1f}, {y_mm:.1f}) -> {self.held or 'nothing'}")
+            if self.held is not None:
+                bx, by = self.hold_bay_mm
+                self._teleport(self.held, bx, by, self.surface_z(bx, by))
         elif event == "release" and self.held is not None:
-            twin_id, self.held = self.held, None
-            self.move(twin_id, x_mm, y_mm)
-            self._recent.append((twin_id, float(x_mm), float(y_mm)))
-            self.log.append(f"release {twin_id} at ({x_mm:.1f}, {y_mm:.1f})")
+            self._pending = (self.held, float(x_mm), float(y_mm))
+            self.held = None
+            self.log.append(f"release {self._pending[0]} at ({x_mm:.1f}, {y_mm:.1f})")
+        elif event == "clear" and self._pending is not None:
+            twin_id, px, py = self._pending
+            self._pending = None
+            self._teleport(twin_id, px, py, self.surface_z(px, py))
+            self.positions[twin_id] = (px, py)
+            self._recent.append((twin_id, px, py))
+            self.log.append(f"place {twin_id} at ({px:.1f}, {py:.1f})")
 
     def begin_trajectory(self) -> None:
         self._recent.clear()
+        self._pending = None
+
+    def recover(self) -> None:
+        """A trajectory failed part-way: give a carried piece back to its tracked square."""
+        carried = self.held or (self._pending[0] if self._pending else None)
+        self.held = None
+        self._pending = None
+        if carried is not None and carried in self.positions:
+            x_mm, y_mm = self.positions[carried]
+            self._teleport(carried, x_mm, y_mm, self.surface_z(x_mm, y_mm))
+            self.log.append(f"recover {carried} at ({x_mm:.1f}, {y_mm:.1f})")
 
     def settle_recent(self) -> None:
         """Stand every tracked piece upright on its tracked spot after the arm parks.
 
-        Over live MQTT the arm keeps swinging for a moment after the last
-        joint command, and while it sweeps across the board it can brush a
-        neighbouring piece and tip it over, not only the piece it just put
-        down. So after waiting for the arm to clear, every tracked piece
-        twin (board pieces and spares) is teleported back to where the
-        assist knows it is, upright. Only the pieces released in this
-        trajectory get the stored-placement ``edit_position`` write; the
-        rest are re-teleported in the running simulation only.
+        The arm is still gliding to park for a moment after the last
+        command, and a brushed neighbour can tip over, not only the piece
+        just placed. So after a short wait every tracked piece twin (board
+        pieces and spares) is teleported back to where the assist knows it
+        is, upright, at its exact resting height. Only the pieces placed in
+        this trajectory get the stored-placement ``edit_position`` write;
+        the rest are re-teleported in the running simulation only. A piece
+        still carried (a trajectory that ended before ``clear``) goes back
+        to its tracked square.
         """
         moved = {twin_id for twin_id, _x, _y in self._recent}
         self._recent.clear()
+        if self.held is not None or self._pending is not None:
+            self.recover()
         if not moved:
             return
         if self.settle_s > 0:
-            time.sleep(self.settle_s)
+            time.sleep(min(self.settle_s, 0.5))
         saved_settle = self.settle_s
         self.settle_s = 0.0
         try:
