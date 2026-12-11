@@ -1,0 +1,370 @@
+"""Pick-lift-carry-release trajectories in SO-101 joint space.
+
+A transfer is eight keyframes: approach at transit height, descend, close,
+lift, carry, lower, open, retreat. Keyframes are then ramped in joint
+space. The solver's angles are kept as-is; a solution outside the usable
+window raises :class:`~chess_arm.kinematics.JointLimitError` instead of
+being quietly clamped. The robot backend still clamps at command time.
+
+Gripper angles follow the SO-101 tutorial: 0° is fully shut and higher
+is more open. Chess pieces are closed to 12°, not 0°, so the jaws do not
+bottom out on the wood.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import chess
+
+from chess_arm.board import BoardGeometry
+from chess_arm.kinematics import (
+    CANONICAL_JOINTS,
+    JointLimitError,
+    JointLimits,
+    UnreachableError,
+    so101_simulation_limits,
+    solve_ik_checked,
+)
+
+GRIPPER_OPEN_DEG = 50.0
+GRIPPER_SHUT_DEG = 12.0
+
+
+class TrayEmptyError(RuntimeError):
+    """A graveyard slot or a spare piece the plan needs is not available."""
+
+
+@dataclass
+class Pose:
+    joints: dict[str, float]
+    x_mm: float
+    y_mm: float
+    z_mm: float
+    label: str
+    event: str | None = None
+
+    def copy(self) -> "Pose":
+        return Pose(dict(self.joints), self.x_mm, self.y_mm, self.z_mm, self.label, self.event)
+
+
+@dataclass
+class Trajectory:
+    keyframes: list[Pose]
+    poses: list[Pose]
+    description: str
+
+    def events(self) -> list[Pose]:
+        return [pose for pose in self.poses if pose.event]
+
+
+@dataclass
+class Spare:
+    color: str
+    kind: str
+    point: tuple[float, float, float]
+    available: bool = True
+
+
+@dataclass
+class TrayState:
+    """Graveyard slots past rank 8, and spare pieces stocked past rank 1."""
+
+    graveyard: list[tuple[float, float, float]]
+    spare_points: list[tuple[float, float, float]]
+    spares: list[Spare] = field(default_factory=list)
+    _grave_index: int = 0
+
+    @classmethod
+    def build(cls, geometry: BoardGeometry, limits: JointLimits | None = None) -> "TrayState":
+        window = limits or so101_simulation_limits()
+
+        def reachable(point: tuple[float, float, float]) -> bool:
+            x_mm, y_mm, _z = point
+            for height in (geometry.grasp_z_mm, geometry.transit_z_mm):
+                try:
+                    solve_ik_checked(x_mm, y_mm, height, window)
+                except (UnreachableError, JointLimitError):
+                    return False
+            return True
+
+        graveyard = [point for point in geometry.tray_candidates("north") if reachable(point)]
+        spare_points = [point for point in geometry.tray_candidates("south") if reachable(point)]
+        if len(graveyard) < 4 or len(spare_points) < 4:
+            raise RuntimeError(
+                "not enough reachable tray slots for the graveyard and the spare tray "
+                f"({len(graveyard)} graveyard, {len(spare_points)} spare). "
+                "Move the board origin or lower the transit height."
+            )
+        return cls(graveyard=graveyard, spare_points=spare_points)
+
+    @property
+    def graveyard_remaining(self) -> int:
+        return len(self.graveyard) - self._grave_index
+
+    def peek_graveyard(self) -> tuple[float, float, float] | None:
+        if self._grave_index >= len(self.graveyard):
+            return None
+        return self.graveyard[self._grave_index]
+
+    def take_graveyard(self) -> tuple[float, float, float]:
+        slot = self.peek_graveyard()
+        if slot is None:
+            raise TrayEmptyError("graveyard tray is full")
+        self._grave_index += 1
+        return slot
+
+    def stock(self, color: str, kind: str) -> Spare:
+        for point in self.spare_points:
+            if any(spare.point == point for spare in self.spares):
+                continue
+            spare = Spare(color=color, kind=kind, point=point, available=True)
+            self.spares.append(spare)
+            return spare
+        raise TrayEmptyError("no free spare slot left to stock")
+
+    def take_spare(self, color: str, kind: str) -> Spare | None:
+        for spare in self.spares:
+            if spare.available and spare.color == color and spare.kind == kind:
+                spare.available = False
+                return spare
+        return None
+
+
+class Planner:
+    """Turn table points and chess moves into ramped joint trajectories."""
+
+    def __init__(
+        self,
+        geometry: BoardGeometry,
+        limits: JointLimits | None = None,
+        *,
+        ramp_steps: int = 4,
+    ) -> None:
+        if ramp_steps < 1:
+            raise ValueError("ramp_steps must be at least 1")
+        self.geometry = geometry
+        self.limits = limits or so101_simulation_limits()
+        self.ramp_steps = ramp_steps
+
+    def plan_pick_place(
+        self,
+        pick_mm: tuple[float, float, float],
+        place_mm: tuple[float, float, float],
+        description: str,
+    ) -> Trajectory:
+        frames = self._keyframes(pick_mm, place_mm, description)
+        return Trajectory(frames, ramp(frames, self.ramp_steps), description)
+
+    def plan_sequence(
+        self,
+        transfers: list[tuple[tuple[float, float, float], tuple[float, float, float], str]],
+    ) -> Trajectory:
+        frames: list[Pose] = []
+        descriptions: list[str] = []
+        for pick_mm, place_mm, description in transfers:
+            frames.extend(self._keyframes(pick_mm, place_mm, description))
+            descriptions.append(description)
+        if not frames:
+            raise ValueError("plan_sequence needs at least one transfer")
+        return Trajectory(frames, ramp(frames, self.ramp_steps), " ; ".join(descriptions))
+
+    def plan_chess_move(
+        self,
+        board: chess.Board,
+        move: chess.Move,
+        trays: TrayState,
+    ) -> Trajectory:
+        """Pick-places for ``move``, including a capture's trip to the graveyard.
+
+        Call :meth:`move_is_reachable` first. This method consumes a graveyard
+        slot when the move captures.
+        """
+        transfers: list[tuple[tuple[float, float, float], tuple[float, float, float], str]] = []
+        if board.is_en_passant(move):
+            captured = move.to_square + (-8 if board.turn == chess.WHITE else 8)
+            slot = trays.take_graveyard()
+            transfers.append(
+                (
+                    self.geometry.grasp_mm(chess.square_name(captured)),
+                    slot,
+                    f"en passant capture {chess.square_name(captured)} to graveyard",
+                )
+            )
+        elif board.is_capture(move):
+            slot = trays.take_graveyard()
+            transfers.append(
+                (
+                    self.geometry.grasp_mm(chess.square_name(move.to_square)),
+                    slot,
+                    f"capture {chess.square_name(move.to_square)} to graveyard",
+                )
+            )
+        if board.is_castling(move):
+            king_from = chess.square_name(move.from_square)
+            king_to = chess.square_name(move.to_square)
+            rook_from, rook_to = _castling_rook_squares(board, move)
+            transfers.append(
+                (
+                    self.geometry.grasp_mm(king_from),
+                    self.geometry.grasp_mm(king_to),
+                    f"castle king {king_from}{king_to}",
+                )
+            )
+            transfers.append(
+                (
+                    self.geometry.grasp_mm(rook_from),
+                    self.geometry.grasp_mm(rook_to),
+                    f"castle rook {rook_from}{rook_to}",
+                )
+            )
+        else:
+            source = chess.square_name(move.from_square)
+            dest = chess.square_name(move.to_square)
+            transfers.append(
+                (
+                    self.geometry.grasp_mm(source),
+                    self.geometry.grasp_mm(dest),
+                    f"{source}{dest}",
+                )
+            )
+        return self.plan_sequence(transfers)
+
+    def move_is_reachable(self, board: chess.Board, move: chess.Move, trays: TrayState) -> bool:
+        """True when every square the move touches, and a graveyard slot if needed, is commandable."""
+        needs_slot = board.is_capture(move)
+        if needs_slot and trays.peek_graveyard() is None:
+            return False
+        for source, dest in _touch_pairs(board, move):
+            if not self.square_is_reachable(source):
+                return False
+            if dest == "graveyard":
+                slot = trays.peek_graveyard()
+                if slot is None or not self.point_is_reachable(slot[0], slot[1]):
+                    return False
+            elif not self.square_is_reachable(dest):
+                return False
+        return True
+
+    def square_is_reachable(self, square: str) -> bool:
+        grasp = self.geometry.grasp_mm(square)
+        transit = self.geometry.transit_mm(square)
+        return self.point_is_reachable(grasp[0], grasp[1], grasp[2]) and self.point_is_reachable(
+            transit[0], transit[1], transit[2]
+        )
+
+    def point_is_reachable(self, x_mm: float, y_mm: float, z_mm: float | None = None) -> bool:
+        if z_mm is None:
+            return self.point_is_reachable(
+                x_mm, y_mm, self.geometry.grasp_z_mm
+            ) and self.point_is_reachable(x_mm, y_mm, self.geometry.transit_z_mm)
+        try:
+            solve_ik_checked(x_mm, y_mm, z_mm, self.limits)
+        except (UnreachableError, JointLimitError):
+            return False
+        return True
+
+    def _keyframes(
+        self,
+        pick_mm: tuple[float, float, float],
+        place_mm: tuple[float, float, float],
+        label: str,
+    ) -> list[Pose]:
+        px, py, pz = pick_mm
+        dx, dy, dz = place_mm
+        transit = self.geometry.transit_z_mm
+        return [
+            self._pose(px, py, transit, GRIPPER_OPEN_DEG, f"{label}: approach"),
+            self._pose(px, py, pz, GRIPPER_OPEN_DEG, f"{label}: descend"),
+            self._pose(px, py, pz, GRIPPER_SHUT_DEG, f"{label}: grasp", event="grasp"),
+            self._pose(px, py, transit, GRIPPER_SHUT_DEG, f"{label}: lift"),
+            self._pose(dx, dy, transit, GRIPPER_SHUT_DEG, f"{label}: carry"),
+            self._pose(dx, dy, dz, GRIPPER_SHUT_DEG, f"{label}: lower"),
+            self._pose(dx, dy, dz, GRIPPER_OPEN_DEG, f"{label}: release", event="release"),
+            self._pose(dx, dy, transit, GRIPPER_OPEN_DEG, f"{label}: retreat"),
+        ]
+
+    def _pose(
+        self,
+        x_mm: float,
+        y_mm: float,
+        z_mm: float,
+        gripper_deg: float,
+        label: str,
+        event: str | None = None,
+    ) -> Pose:
+        arm = solve_ik_checked(x_mm, y_mm, z_mm, self.limits)
+        joints = {**arm, "6": gripper_deg}
+        bad = self.limits.violations(joints)
+        if bad:
+            raise JointLimitError(f"gripper or wrist outside limits at {label}: {bad}")
+        return Pose(joints, x_mm, y_mm, z_mm, label, event)
+
+
+def ramp(keyframes: list[Pose], steps: int) -> list[Pose]:
+    """Linear joint-space steps from one keyframe to the next.
+
+    The event tag stays on the keyframe itself, which is the last sample
+    of each segment, so a grasp fires at the closed pose and not halfway
+    through the close.
+    """
+    if steps < 1:
+        raise ValueError("steps must be at least 1")
+    if not keyframes:
+        return []
+    poses: list[Pose] = [keyframes[0].copy()]
+    for index in range(1, len(keyframes)):
+        start = keyframes[index - 1]
+        end = keyframes[index]
+        for sample in range(1, steps + 1):
+            blend = sample / steps
+            joints = {
+                name: start.joints[name] + blend * (end.joints[name] - start.joints[name])
+                for name in CANONICAL_JOINTS
+                if name in start.joints and name in end.joints
+            }
+            poses.append(
+                Pose(
+                    joints=joints,
+                    x_mm=start.x_mm + blend * (end.x_mm - start.x_mm),
+                    y_mm=start.y_mm + blend * (end.y_mm - start.y_mm),
+                    z_mm=start.z_mm + blend * (end.z_mm - start.z_mm),
+                    label=end.label if sample == steps else f"{end.label} ({sample}/{steps})",
+                    event=end.event if sample == steps else None,
+                )
+            )
+    return poses
+
+
+def placed_squares(board: chess.Board, move: chess.Move) -> list[str]:
+    """Board squares a successful ``move`` releases a piece onto."""
+    if board.is_castling(move):
+        _rook_from, rook_to = _castling_rook_squares(board, move)
+        return [chess.square_name(move.to_square), rook_to]
+    return [chess.square_name(move.to_square)]
+
+
+def _touch_pairs(board: chess.Board, move: chess.Move) -> list[tuple[str, str]]:
+    """``(source, dest)`` pairs. ``dest`` is ``"graveyard"`` for a captured piece."""
+    pairs: list[tuple[str, str]] = []
+    if board.is_en_passant(move):
+        captured = move.to_square + (-8 if board.turn == chess.WHITE else 8)
+        pairs.append((chess.square_name(captured), "graveyard"))
+    elif board.is_capture(move):
+        pairs.append((chess.square_name(move.to_square), "graveyard"))
+    if board.is_castling(move):
+        pairs.append((chess.square_name(move.from_square), chess.square_name(move.to_square)))
+        pairs.append(_castling_rook_squares(board, move))
+    else:
+        pairs.append((chess.square_name(move.from_square), chess.square_name(move.to_square)))
+    return pairs
+
+
+def _castling_rook_squares(board: chess.Board, move: chess.Move) -> tuple[str, str]:
+    if board.is_kingside_castling(move):
+        if board.turn == chess.WHITE:
+            return "h1", "f1"
+        return "h8", "f8"
+    if board.turn == chess.WHITE:
+        return "a1", "d1"
+    return "a8", "d8"

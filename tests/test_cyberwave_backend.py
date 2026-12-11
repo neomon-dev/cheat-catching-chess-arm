@@ -1,0 +1,363 @@
+"""Cyberwave adapter against a fake SDK. No network and no credits."""
+
+import math
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from chess_arm.kinematics import so101_simulation_limits
+from chess_arm.planner import Pose, Trajectory
+from chess_arm.robot import CyberwaveRobotBackend
+
+
+class _Calibration:
+    def to_dict(self):
+        return {
+            "joint_calibration": {
+                "_1": {"range_min": -2.0, "range_max": 2.0},
+                "_2": {"range_min": -1.5, "range_max": 1.5},
+                "_3": {"range_min": -1.7, "range_max": 1.7},
+                "_4": {"range_min": -1.6, "range_max": 1.6},
+                "_5": {"range_min": -2.5, "range_max": 2.5},
+                "_6": {"range_min": 0.0, "range_max": 1.2},
+            }
+        }
+
+
+class _DictJoints:
+    """Tutorial shape: ``get()`` returns ``{sdk_name: radians}``."""
+
+    def __init__(self):
+        self.calls = []
+        self.state = {}
+        self.calibration = self
+
+    def get(self, robot_type="follower"):
+        if robot_type == "follower" and not self.state:
+            return _Calibration()
+        return dict(self.state)
+
+    def set(self, name, position, degrees=True, **kwargs):
+        self.calls.append({"name": name, "position": position, "degrees": degrees})
+        radians = math.radians(position) if degrees else position
+        self.state[name] = radians
+
+
+class _PerJointJoints:
+    """Uploaded JointController: ``get(name)`` and ``get_all()`` are radians."""
+
+    def __init__(self):
+        self.calls = []
+        self.state = {}
+
+    def set(self, name, position, degrees=True, **kwargs):
+        self.calls.append({"name": name, "position": position, "degrees": degrees})
+        self.state[name] = math.radians(position) if degrees else position
+
+    def get(self, joint_name):
+        if joint_name not in self.state:
+            raise RuntimeError(f"no telemetry for {joint_name}")
+        return self.state[joint_name]
+
+    def get_all(self):
+        return dict(self.state)
+
+
+class _SilentJoints(_PerJointJoints):
+    def get(self, joint_name):
+        raise RuntimeError("no telemetry")
+
+    def get_all(self):
+        return {}
+
+
+class _Alerts:
+    def __init__(self):
+        self.created = []
+
+    def create(self, **kwargs):
+        self.created.append(kwargs)
+        return kwargs
+
+
+class _Robot:
+    def __init__(self, joints):
+        self.joints = joints
+        self.alerts = _Alerts()
+        self.uuid = "robot-uuid"
+        self.frames = 0
+
+    def get_controllable_joint_names(self):
+        return ["_1", "_2", "_3", "_4", "_5", "_6"]
+
+    def get_calibration(self, robot_type="follower"):
+        return _Calibration()
+
+    def capture_frame(self, format="path", **kwargs):
+        self.frames += 1
+        image = np.zeros((4, 4, 3), dtype=np.uint8)
+        image[..., 0] = 10  # B
+        image[..., 2] = 200  # R
+        return image
+
+
+class _Client:
+    def __init__(self, robot):
+        self.robot = robot
+        self.modes = []
+        self.twins = []
+
+    def twin(self, **kwargs):
+        self.twins.append(kwargs)
+        return self.robot
+
+    def affect(self, mode, **kwargs):
+        self.modes.append(mode)
+        return self
+
+
+def _trajectory(angle=10.0):
+    joints = {str(index): angle for index in range(1, 7)}
+    pose = Pose(joints, 100.0, 0.0, 12.0, "hold", event="grasp")
+    return Trajectory([pose], [pose], "hold")
+
+
+def test_connect_affects_simulation_and_maps_joint_names():
+    robot = _Robot(_DictJoints())
+    client = _Client(robot)
+    backend = CyberwaveRobotBackend(twin_id="twin-uuid", client=client, robot=None)
+    backend.connect()
+    assert client.modes == ["simulation"]
+    assert client.twins == [{"twin_id": "twin-uuid"}]
+    assert backend.name_map["1"] == "_1"
+    assert backend.name_map["6"] == "_6"
+    # Calibration ranges were radians. 2 rad is about 114.6°, then the margin.
+    lower, upper = backend.limits.usable("1")
+    assert lower == pytest.approx(math.degrees(-2.0) + 3.0)
+    assert upper == pytest.approx(math.degrees(2.0) - 3.0)
+
+
+def test_set_uses_degrees_and_sdk_names_and_readback_accepts_a_dict():
+    joints = _DictJoints()
+    # Seed a non-empty state so calibration get() is not confused with joint get().
+    # The dict-shaped fake uses get() for both; connect reads calibration first,
+    # while state is still empty, and execute reads joints after set().
+    robot = _Robot(joints)
+    client = _Client(robot)
+    backend = CyberwaveRobotBackend(client=client, robot=robot, limits=so101_simulation_limits())
+    backend.connect()
+    backend.execute(_trajectory(20.0))
+    assert joints.calls
+    assert all(call["degrees"] is True for call in joints.calls)
+    assert {call["name"] for call in joints.calls} == {"_1", "_2", "_3", "_4", "_5", "_6"}
+    assert joints.calls[0]["position"] == pytest.approx(20.0)
+    assert backend.joint_degrees()["1"] == pytest.approx(20.0, abs=1e-6)
+
+
+def test_uploaded_joint_controller_shape_and_clamp():
+    joints = _PerJointJoints()
+    robot = _Robot(joints)
+    robot.get_calibration = None
+    client = _Client(robot)
+    backend = CyberwaveRobotBackend(client=client, robot=robot)
+    # No calibration handle and no get_calibration: keep the simulation window,
+    # whose usable max on joint 2 is 177°.
+    backend.connect()
+    wild = {str(index): 0.0 for index in range(1, 7)}
+    wild["2"] = 179.0  # usable max is 177° inside the ±180° simulation window
+    pose = Pose(wild, 0, 0, 12, "clamp", event="grasp")
+    backend.execute(Trajectory([pose], [pose], "clamp"))
+    lift = next(call for call in joints.calls if call["name"] == "_2")
+    assert lift["degrees"] is True
+    # Catalog shoulder-lift stop is +100°. 179° is clamped onto that stop.
+    assert lift["position"] == pytest.approx(100.0)
+
+
+def test_missing_telemetry_raises_instead_of_passing():
+    robot = _Robot(_SilentJoints())
+    client = _Client(robot)
+    backend = CyberwaveRobotBackend(client=client, robot=robot, limits=so101_simulation_limits())
+    robot.joints_calibration_holder = _Calibration()
+    backend.name_map = {str(index): f"_{index}" for index in range(1, 7)}
+    backend._robot = robot
+    backend.connected = True
+    with pytest.raises(RuntimeError, match="no telemetry"):
+        backend.execute(_trajectory())
+
+
+def test_capture_converts_bgr_and_alert_uses_documented_fields():
+    robot = _Robot(_PerJointJoints())
+    client = _Client(robot)
+    backend = CyberwaveRobotBackend(
+        twin_id="arm",
+        camera_twin_id="cam",
+        client=client,
+        robot=robot,
+        limits=so101_simulation_limits(),
+    )
+    robot.joints.calibration = None
+    backend.connect()
+    assert {"twin_id": "cam"} in client.twins
+    frame = backend.capture_frame()
+    # Source B channel 10 became the RGB blue channel; source R 200 became red.
+    assert frame[0, 0, 0] == 200
+    assert frame[0, 0, 2] == 10
+    backend.raise_alert(
+        {
+            "name": "Cheating detected: pawn e4 to c4",
+            "description": "Illegal move. Restoring it from c4 to e4.",
+            "alert_type": "cheating_detected",
+            "severity": "warning",
+            "category": "business",
+            "source_type": "simulation",
+        }
+    )
+    created = robot.alerts.created[0]
+    assert created["alert_type"] == "cheating_detected"
+    assert created["description"].startswith("Illegal move")
+    assert "message" not in created
+    assert created["source_type"] == "simulation"
+    assert created["category"] == "business"
+
+
+def test_capabilities_helper_is_preferred_when_it_imports(monkeypatch):
+    module = types.ModuleType("cyberwave.twin.capabilities")
+
+    def controllable_joint_names(robot):
+        return ["j1", "j2", "j3", "j4", "j5", "j6"]
+
+    module.controllable_joint_names = controllable_joint_names
+    twin_pkg = types.ModuleType("cyberwave.twin")
+    monkeypatch.setitem(sys.modules, "cyberwave.twin", twin_pkg)
+    monkeypatch.setitem(sys.modules, "cyberwave.twin.capabilities", module)
+    robot = _Robot(_PerJointJoints())
+    client = _Client(robot)
+    backend = CyberwaveRobotBackend(client=client, robot=robot, limits=so101_simulation_limits())
+    robot.joints.calibration = None
+    backend.connect()
+    assert backend.name_map == {str(index): f"j{index}" for index in range(1, 7)}
+    backend.execute(_trajectory(0.0))
+    assert robot.joints.calls[0]["name"] == "j1"
+    assert robot.joints.calls[0]["degrees"] is True
+
+
+class _EmptyCalibration:
+    def to_dict(self):
+        return {"joint_calibration": {}}
+
+
+class _FlakyCamera:
+    def __init__(self):
+        self.calls = 0
+
+    def capture_frame(self, format="numpy", **kwargs):
+        self.calls += 1
+        if self.calls == 1:
+            raise RuntimeError("404 no frame available")
+        image = np.zeros((360, 640, 3), dtype=np.uint8)
+        image[..., 0] = 180
+        image[..., 2] = 20
+        return image
+
+
+class _ActiveSimulation:
+    def __init__(self):
+        self.stops = 0
+
+    def stop(self):
+        self.stops += 1
+
+
+def test_empty_follower_calibration_uses_catalog_stops():
+    robot = _Robot(_PerJointJoints())
+    robot.get_calibration = lambda robot_type="follower": _EmptyCalibration()
+    backend = CyberwaveRobotBackend(client=_Client(robot), robot=robot)
+    backend.connect()
+    assert backend.limits.usable("1") == (-110.0, 110.0)
+    assert backend.limits.usable("3") == (-100.0, 90.0)
+    assert backend.limits.usable("4") == (-95.0, 95.0)
+    assert backend.limits.usable("6") == (-10.0, 100.0)
+
+
+def test_parked_capture_retries_a_404_and_accepts_640x360():
+    joints = _PerJointJoints()
+    robot = _Robot(joints)
+    robot.get_calibration = None
+    camera = _FlakyCamera()
+    backend = CyberwaveRobotBackend(client=_Client(robot), robot=robot)
+    backend.connect()
+    backend._camera = camera
+    backend.frame_retry_delay_s = 0.0
+    frame = backend.capture_frame()
+    assert camera.calls == 2
+    assert frame.shape == (360, 640, 3)
+    assert frame[0, 0, 0] == 20
+    assert frame[0, 0, 2] == 180
+    assert any(
+        call["name"] == "_1" and call["position"] == pytest.approx(-90.0) and call["degrees"] is True
+        for call in joints.calls
+    )
+
+
+def test_close_stops_the_mujoco_run_once():
+    robot = _Robot(_PerJointJoints())
+    robot.get_calibration = None
+    client = _Client(robot)
+    active = _ActiveSimulation()
+
+    class _Sims:
+        def get_active(self, env_id):
+            assert env_id == "env-1"
+            return active
+
+    client.environments = types.SimpleNamespace(simulations=_Sims())
+    client.config = types.SimpleNamespace(environment_id="env-1")
+    backend = CyberwaveRobotBackend(client=client, robot=robot, runtime_mode="simulation")
+    backend.connect()
+    backend.close()
+    backend.close()
+    assert active.stops == 1
+
+
+def test_open_client_does_not_pass_workspace_id(monkeypatch):
+    import os
+
+    captured: dict = {}
+
+    class _FakeCyberwave:
+        def __init__(self, *args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+
+    package = types.ModuleType("cyberwave")
+    package.Cyberwave = _FakeCyberwave
+    monkeypatch.setitem(sys.modules, "cyberwave", package)
+    monkeypatch.setenv("CYBERWAVE_WORKSPACE_ID", "do-not-pass")
+    from chess_arm.robot import open_cyberwave_client
+
+    open_cyberwave_client()
+    assert captured["args"] == ()
+    assert "workspace_id" not in captured["kwargs"]
+    assert os.environ["CYBERWAVE_WORKSPACE_ID"] == "do-not-pass"
+
+
+def test_live_runner_stops_before_connecting_when_the_key_is_missing():
+    import os
+    import subprocess
+
+    env = os.environ.copy()
+    env.pop("CYBERWAVE_API_KEY", None)
+    script = Path(__file__).resolve().parents[1] / "scripts" / "run_live_mujoco.py"
+    completed = subprocess.run(
+        [sys.executable, str(script), "--check-motion"],
+        cwd=script.parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 1
+    assert "CYBERWAVE_API_KEY" in completed.stderr

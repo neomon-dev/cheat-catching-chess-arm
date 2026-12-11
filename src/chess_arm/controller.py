@@ -1,0 +1,427 @@
+"""Closed loop: look, classify, move or repair, look again.
+
+A human turn is whatever the overhead camera shows relative to the
+engine. A legal sighting is pushed, then the engine's reply is planned
+and executed. Sabotage is alerted and undone (or recovered from the spare
+tray). After the arm moves, a second frame has to match the position the
+engine expects. One mismatch is treated as a grasp slip and the same
+trajectory is run again. A second mismatch raises a ``manipulation_failed``
+alert and leaves the engine unmoved for that robot action.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import chess
+
+from chess_arm.board import BoardGeometry
+from chess_arm.engine import ChessEngine
+from chess_arm.kinematics import (
+    JointLimitError,
+    JointLimits,
+    UnreachableError,
+    format_reach_map,
+    so101_simulation_limits,
+    workspace_report,
+)
+from chess_arm.metrics import TrialMetrics
+from chess_arm.planner import Planner, TrayEmptyError, TrayState, placed_squares
+from chess_arm.robot import MockRobotBackend, RobotBackend
+from chess_arm.sabotage import (
+    DISPLACED_PIECE,
+    ILLEGAL_MOVE,
+    LEGAL_MOVE,
+    NO_CHANGE,
+    STOLEN_PIECE,
+    Verdict,
+    classify,
+)
+from chess_arm.vision import BoardObservation, PlanarHomography, SyntheticOverheadCamera, detect_board
+
+DEFAULT_FEN = "4k3/8/8/8/8/8/4P3/4K3 w - - 0 1"
+DEFAULT_SPARES = (("white", "p"), ("black", "p"))
+
+
+@dataclass
+class TurnResult:
+    kind: str
+    ok: bool
+    trace: list[str]
+    retries: int
+    move_uci: str | None = None
+    reply_uci: str | None = None
+    alert_types: list[str] = field(default_factory=list)
+
+
+@dataclass
+class OfflineCell:
+    """The Phase 1 stack: engine, mock arm, camera, planner, controller."""
+
+    geometry: BoardGeometry
+    limits: JointLimits
+    engine: ChessEngine
+    robot: MockRobotBackend
+    planner: Planner
+    trays: TrayState
+    camera: SyntheticOverheadCamera
+    homography: PlanarHomography
+    metrics: TrialMetrics
+    controller: "ClosedLoopController"
+
+
+class ClosedLoopController:
+    def __init__(
+        self,
+        engine: ChessEngine,
+        robot: RobotBackend,
+        planner: Planner,
+        trays: TrayState,
+        homography: PlanarHomography,
+        metrics: TrialMetrics | None = None,
+        *,
+        offset_threshold_mm: float = 6.0,
+    ) -> None:
+        self.engine = engine
+        self.robot = robot
+        self.planner = planner
+        self.trays = trays
+        self.homography = homography
+        self.metrics = metrics if metrics is not None else TrialMetrics()
+        self.offset_threshold_mm = offset_threshold_mm
+        self.geometry = planner.geometry
+
+    def observe(self) -> BoardObservation:
+        return detect_board(self.robot.capture_frame(), self.homography, self.geometry)
+
+    def settle_human_turn(self) -> TurnResult:
+        """Capture, classify, act, and verify. Returns the trace of what happened."""
+        started = time.perf_counter()
+        observation = self.observe()
+        verdict = classify(
+            self.engine.board,
+            observation,
+            offset_threshold_mm=self.offset_threshold_mm,
+        )
+        trace = [verdict.detail]
+        alert_types: list[str] = []
+        if verdict.alert is not None:
+            self._emit(verdict.alert, trace, alert_types)
+        retries = 0
+        move_uci: str | None = None
+        reply_uci: str | None = None
+        if verdict.kind == LEGAL_MOVE:
+            ok, retries, move_uci, reply_uci = self._play_legal(verdict, trace, alert_types)
+        elif verdict.kind == ILLEGAL_MOVE:
+            ok, retries = self._restore(verdict, observation, trace, alert_types)
+        elif verdict.kind == DISPLACED_PIECE:
+            ok, retries = self._recenter(verdict, trace, alert_types)
+        elif verdict.kind == STOLEN_PIECE:
+            ok, retries = self._recover(verdict, trace, alert_types)
+        elif verdict.kind == NO_CHANGE:
+            ok = True
+        else:
+            ok = False
+            trace.append("unexplained board change; no motion commanded")
+        elapsed = time.perf_counter() - started
+        self.metrics.record_turn(
+            kind=verdict.kind,
+            ok=ok,
+            retries=retries,
+            elapsed_s=elapsed,
+            trace=trace,
+        )
+        return TurnResult(
+            kind=verdict.kind,
+            ok=ok,
+            trace=trace,
+            retries=retries,
+            move_uci=move_uci,
+            reply_uci=reply_uci,
+            alert_types=alert_types,
+        )
+
+    def _play_legal(
+        self,
+        verdict: Verdict,
+        trace: list[str],
+        alert_types: list[str],
+    ) -> tuple[bool, int, str, str | None]:
+        move = verdict.move
+        assert move is not None
+        san = self.engine.board.san(move)
+        self.engine.push(move)
+        trace.append(f"accepted human {san} ({move.uci()})")
+        try:
+            reply, trajectory, note = self._select_reply()
+        except UnreachableError as exc:
+            self.metrics.record_engine_move(False)
+            trace.append(str(exc))
+            self._emit(_failure_alert(str(exc)), trace, alert_types)
+            return False, 0, move.uci(), None
+        if note:
+            trace.append(note)
+        reply_san = self.engine.board.san(reply)
+        trace.append(f"engine ({self.engine.backend}) reply {reply_san} ({reply.uci()})")
+        expected = self.engine.board.copy()
+        expected.push(reply)
+        ok, retries = self._execute_verified(
+            trajectory,
+            expected,
+            placed_squares(self.engine.board, reply),
+            trace,
+            alert_types,
+            what="engine move",
+        )
+        if ok:
+            self.engine.push(reply)
+        self.metrics.record_engine_move(ok)
+        return ok, retries, move.uci(), reply.uci()
+
+    def _select_reply(self) -> tuple[chess.Move, Any, str]:
+        ranked = self.engine.ranked_moves()
+        for index, move in enumerate(ranked):
+            if not self.planner.move_is_reachable(self.engine.board, move, self.trays):
+                continue
+            try:
+                trajectory = self.planner.plan_chess_move(self.engine.board, move, self.trays)
+            except (UnreachableError, JointLimitError, TrayEmptyError):
+                continue
+            note = ""
+            if index != 0:
+                note = (
+                    f"top engine move {ranked[0].uci()} is outside the arm workspace; "
+                    f"playing {move.uci()} instead"
+                )
+            return move, trajectory, note
+        raise UnreachableError("no legal reply is inside the SO-101 workspace and tray layout")
+
+    def _restore(
+        self,
+        verdict: Verdict,
+        observation: BoardObservation,
+        trace: list[str],
+        alert_types: list[str],
+    ) -> tuple[bool, int]:
+        source = verdict.source_square
+        offending = verdict.offending_square
+        if source is None or offending is None:
+            trace.append("illegal move had no squares to restore")
+            return False, 0
+        dx, dy = observation.offset_mm(offending)
+        centre_x, centre_y, _z = self.geometry.square_center_mm(offending)
+        pick = (centre_x + dx, centre_y + dy, self.geometry.grasp_z_mm)
+        place = self.geometry.grasp_mm(source)
+        try:
+            trajectory = self.planner.plan_pick_place(
+                pick, place, f"restore {offending} to {source}"
+            )
+        except (UnreachableError, JointLimitError) as exc:
+            trace.append(f"restore plan failed: {exc}")
+            self.metrics.record_recovery(False)
+            return False, 0
+        ok, retries = self._execute_verified(
+            trajectory,
+            self.engine.board.copy(),
+            [source],
+            trace,
+            alert_types,
+            what="restore",
+        )
+        self.metrics.record_recovery(ok)
+        return ok, retries
+
+    def _recenter(
+        self,
+        verdict: Verdict,
+        trace: list[str],
+        alert_types: list[str],
+    ) -> tuple[bool, int]:
+        transfers = []
+        placed: list[str] = []
+        for item in verdict.displaced:
+            centre_x, centre_y, _z = self.geometry.square_center_mm(item.square)
+            dx, dy = item.offset_mm
+            pick = (centre_x + dx, centre_y + dy, self.geometry.grasp_z_mm)
+            place = self.geometry.grasp_mm(item.square)
+            transfers.append((pick, place, f"re-centre {item.square}"))
+            placed.append(item.square)
+        try:
+            trajectory = self.planner.plan_sequence(transfers)
+        except (UnreachableError, JointLimitError) as exc:
+            trace.append(f"re-centre plan failed: {exc}")
+            self.metrics.record_recovery(False)
+            return False, 0
+        ok, retries = self._execute_verified(
+            trajectory,
+            self.engine.board.copy(),
+            placed,
+            trace,
+            alert_types,
+            what="re-centre",
+        )
+        self.metrics.record_recovery(ok)
+        return ok, retries
+
+    def _recover(
+        self,
+        verdict: Verdict,
+        trace: list[str],
+        alert_types: list[str],
+    ) -> tuple[bool, int]:
+        retries = 0
+        for missing in verdict.missing:
+            spare = self.trays.take_spare(missing.color, missing.kind)
+            if spare is None:
+                trace.append(
+                    f"spare tray has no {missing.color} {missing.kind}; "
+                    "halting for human approval"
+                )
+                self.metrics.record_recovery(False)
+                return False, retries
+            try:
+                trajectory = self.planner.plan_pick_place(
+                    spare.point,
+                    self.geometry.grasp_mm(missing.square),
+                    f"recover {missing.color} {missing.kind} onto {missing.square}",
+                )
+            except (UnreachableError, JointLimitError, TrayEmptyError) as exc:
+                trace.append(f"recovery plan failed: {exc}")
+                self.metrics.record_recovery(False)
+                return False, retries
+            ok, attempt_retries = self._execute_verified(
+                trajectory,
+                self.engine.board.copy(),
+                [missing.square],
+                trace,
+                alert_types,
+                what=f"recover {missing.square}",
+            )
+            retries += attempt_retries
+            self.metrics.record_recovery(ok)
+            if not ok:
+                return False, retries
+        return True, retries
+
+    def _execute_verified(
+        self,
+        trajectory: Any,
+        expected: chess.Board,
+        placed: list[str],
+        trace: list[str],
+        alert_types: list[str],
+        *,
+        what: str,
+    ) -> tuple[bool, int]:
+        retries = 0
+        for attempt in (1, 2):
+            self.robot.execute(trajectory)
+            observation = self.observe()
+            if _matches(observation, expected, placed, self.offset_threshold_mm):
+                trace.append(f"second look OK ({what}, attempt {attempt})")
+                return True, retries
+            trace.append(f"second look mismatch ({what}, attempt {attempt})")
+            if attempt == 1:
+                retries = 1
+                self.metrics.record_retry()
+                trace.append("retrying once after a missed grasp")
+                continue
+        self._emit(
+            _failure_alert(f"{what} did not match the board after a retry"),
+            trace,
+            alert_types,
+        )
+        return False, retries
+
+    def _emit(self, alert: dict[str, Any], trace: list[str], alert_types: list[str]) -> None:
+        self.robot.raise_alert(alert)
+        self.metrics.record_alert(alert)
+        alert_types.append(alert["alert_type"])
+        trace.append(f"alert {alert['alert_type']}: {alert['name']}")
+
+
+def build_offline_cell(
+    fen: str | None = None,
+    *,
+    spares: tuple[tuple[str, str], ...] = DEFAULT_SPARES,
+    depth: int = 8,
+    seed: int = 0,
+    image_size: tuple[int, int] = (640, 640),
+    force_backend: str | None = None,
+) -> OfflineCell:
+    """Wire the offline stack around ``fen`` (default: the demo king-and-pawn position)."""
+    geometry = BoardGeometry()
+    limits = so101_simulation_limits()
+    trays = TrayState.build(geometry, limits)
+    stocked = [trays.stock(color, kind) for color, kind in spares]
+    engine = ChessEngine(fen or DEFAULT_FEN, depth=depth, force_backend=force_backend)
+    robot = MockRobotBackend(
+        geometry,
+        engine.fen,
+        spares=stocked,
+        seed=seed,
+        image_size=image_size,
+    )
+    planner = Planner(geometry, limits)
+    metrics = TrialMetrics()
+    controller = ClosedLoopController(
+        engine,
+        robot,
+        planner,
+        trays,
+        robot.camera.homography,
+        metrics,
+    )
+    return OfflineCell(
+        geometry=geometry,
+        limits=limits,
+        engine=engine,
+        robot=robot,
+        planner=planner,
+        trays=trays,
+        camera=robot.camera,
+        homography=robot.camera.homography,
+        metrics=metrics,
+        controller=controller,
+    )
+
+
+def reach_summary(geometry: BoardGeometry | None = None, limits: JointLimits | None = None) -> str:
+    report = workspace_report(geometry or BoardGeometry(), limits or so101_simulation_limits())
+    unreachable = [item.square for item in report if not item.ok]
+    header = f"Reachable squares: {sum(item.ok for item in report)}/64"
+    if unreachable:
+        header += " (unreachable: " + " ".join(unreachable) + ")"
+    return header + "\n" + format_reach_map(report)
+
+
+def _matches(
+    observation: BoardObservation,
+    expected: chess.Board,
+    placed: list[str],
+    threshold_mm: float,
+) -> bool:
+    from chess_arm.sabotage import color_map
+
+    if observation.occupancy_map() != color_map(expected):
+        return False
+    for square in placed:
+        if observation.squares[square].occupancy == "empty":
+            return False
+        dx, dy = observation.offset_mm(square)
+        if (dx * dx + dy * dy) ** 0.5 > threshold_mm:
+            return False
+    return True
+
+
+def _failure_alert(description: str) -> dict[str, Any]:
+    return {
+        "name": "Manipulation failed",
+        "description": description,
+        "alert_type": "manipulation_failed",
+        "severity": "error",
+        "category": "business",
+        "source_type": "simulation",
+    }

@@ -1,0 +1,684 @@
+"""Robot backends: an offline board simulator and a Cyberwave twin adapter.
+
+:class:`RobotBackend` is the surface the controller drives. Both backends
+execute a :class:`~chess_arm.planner.Trajectory`, return an RGB overhead
+frame, and record an alert payload.
+
+:class:`MockRobotBackend` moves pieces on a simulated table, can drop a
+grasp on purpose, and renders the synthetic camera. Nothing here talks to
+the network.
+
+:class:`CyberwaveRobotBackend` is the Phase 2 adapter. It only calls SDK
+surfaces that are in the uploaded Cyberwave sources or the SO-101 picking
+tutorial:
+
+* ``Cyberwave()``, ``cw.twin(...)``, ``cw.affect("simulation")``
+* ``controllable_joint_names(robot)`` or ``robot.get_controllable_joint_names()``
+* ``robot.joints.set(name, angle, degrees=True)`` — degrees are opt-in
+  because the tutorial's SDK takes radians by default, while the uploaded
+  ``JointController.set`` defaults ``degrees=True``. Passing it explicitly
+  matches both.
+* ``robot.joints.calibration.get(robot_type="follower")`` (tutorial) or
+  ``robot.get_calibration(robot_type="follower")`` (uploaded twin)
+* encoder readback via ``joints.get()`` when that returns a radian dict
+  (tutorial), otherwise ``joints.get_all()`` / ``joints.get(name)`` (uploaded
+  ``JointController``). Empty telemetry raises; it is not treated as success.
+* ``capture_frame("numpy")`` (BGR), with ``get_frame("numpy")`` and
+  ``camera.read()`` as fallbacks present on camera twins
+* ``robot.alerts.create(name=..., description=..., alert_type=..., severity=...,
+  category=..., source_type=...)``
+
+``cw.affect("simulation")`` starts a billable MuJoCo run. This class does
+not connect until :meth:`CyberwaveRobotBackend.connect` is called, and the
+offline demo never calls it.
+"""
+
+from __future__ import annotations
+
+import atexit
+import math
+import os
+import signal
+import time
+from dataclasses import dataclass, field
+from typing import Any, Protocol, runtime_checkable
+
+import chess
+import numpy as np
+
+from chess_arm.board import BoardGeometry
+from chess_arm.kinematics import (
+    CANONICAL_JOINTS,
+    PARKED_POSE_DEG,
+    JointLimits,
+    limits_from_calibration_dict,
+    so101_simulation_limits,
+)
+from chess_arm.planner import Spare, Trajectory
+from chess_arm.vision import Sprite, SyntheticOverheadCamera
+
+GRASP_RADIUS_MM = 12.0
+
+
+@runtime_checkable
+class RobotBackend(Protocol):
+    def execute(self, trajectory: Trajectory) -> None: ...
+
+    def capture_frame(self) -> np.ndarray: ...
+
+    def raise_alert(self, alert: dict[str, Any]) -> None: ...
+
+    def joint_degrees(self) -> dict[str, float]: ...
+
+
+@dataclass
+class SimPiece:
+    color: str
+    kind: str
+    x_mm: float
+    y_mm: float
+    square: str | None
+    location: str
+
+
+class MockRobotBackend:
+    """Table, gripper, and overhead camera, with optional grasp-slip injection.
+
+    Closing the gripper on a piece within :data:`GRASP_RADIUS_MM` of the
+    grasp event picks it up. A configured slip leaves the piece where it
+    is and consumes one failure. Opening the gripper releases the held
+    piece at the release event's table point.
+    """
+
+    def __init__(
+        self,
+        geometry: BoardGeometry,
+        fen: str | None = None,
+        *,
+        spares: list[Spare] | None = None,
+        seed: int = 0,
+        image_size: tuple[int, int] = (640, 640),
+    ) -> None:
+        self.geometry = geometry
+        self.camera = SyntheticOverheadCamera(geometry, image_size=image_size, seed=seed)
+        self.pieces: list[SimPiece] = []
+        self.alerts: list[dict[str, Any]] = []
+        self.trajectories: list[Trajectory] = []
+        self.joints: dict[str, float] = {
+            "1": 0.0,
+            "2": 20.0,
+            "3": -40.0,
+            "4": 70.0,
+            "5": 0.0,
+            "6": 50.0,
+        }
+        self.slip_remaining = 0
+        self.slips = 0
+        self._holding: SimPiece | None = None
+        self._load_fen(chess.Board() if fen is None else chess.Board(fen))
+        for spare in spares or []:
+            self.pieces.append(
+                SimPiece(
+                    color=spare.color,
+                    kind=spare.kind,
+                    x_mm=spare.point[0],
+                    y_mm=spare.point[1],
+                    square=None,
+                    location="spare",
+                )
+            )
+
+    def inject_grasp_slips(self, count: int) -> None:
+        """The next ``count`` grasps that find a piece will fail to pick it up."""
+        if count < 0:
+            raise ValueError("slip count must be non-negative")
+        self.slip_remaining = count
+
+    def piece_on(self, square: str) -> SimPiece | None:
+        for piece in self.pieces:
+            if piece.location == "board" and piece.square == square:
+                return piece
+        return None
+
+    def relocate(self, source: str, dest: str) -> None:
+        """Human move on the physical board. An occupant of ``dest`` is removed."""
+        piece = self._require(source)
+        occupant = self.piece_on(dest)
+        if occupant is not None and occupant is not piece:
+            occupant.location = "stolen"
+            occupant.square = None
+        x_mm, y_mm, _z = self.geometry.square_center_mm(dest)
+        piece.x_mm = x_mm
+        piece.y_mm = y_mm
+        piece.square = dest
+        piece.location = "board"
+
+    def nudge(self, square: str, dx_mm: float, dy_mm: float) -> None:
+        """Slide the piece on ``square`` off its centre by ``(dx, dy)`` mm."""
+        piece = self._require(square)
+        x_mm, y_mm, _z = self.geometry.square_center_mm(square)
+        piece.x_mm = x_mm + dx_mm
+        piece.y_mm = y_mm + dy_mm
+
+    def steal(self, square: str) -> None:
+        """Remove the piece on ``square`` from the table without a capture."""
+        piece = self._require(square)
+        piece.location = "stolen"
+        piece.square = None
+
+    def execute(self, trajectory: Trajectory) -> None:
+        self.trajectories.append(trajectory)
+        for pose in trajectory.poses:
+            self.joints = dict(pose.joints)
+            if pose.event == "grasp":
+                self._grasp(pose.x_mm, pose.y_mm)
+            elif pose.event == "release":
+                self._release(pose.x_mm, pose.y_mm)
+
+    def capture_frame(self) -> np.ndarray:
+        sprites = [
+            Sprite(piece.x_mm, piece.y_mm, piece.color)
+            for piece in self.pieces
+            if piece.location == "board"
+        ]
+        return self.camera.render(sprites)
+
+    def raise_alert(self, alert: dict[str, Any]) -> None:
+        self.alerts.append(dict(alert))
+
+    def joint_degrees(self) -> dict[str, float]:
+        return dict(self.joints)
+
+    def _grasp(self, x_mm: float, y_mm: float) -> None:
+        if self._holding is not None:
+            return
+        nearest = self._nearest(x_mm, y_mm, ("board", "spare", "graveyard"))
+        if nearest is None:
+            return
+        if self.slip_remaining > 0:
+            self.slip_remaining -= 1
+            self.slips += 1
+            return
+        nearest.location = "gripper"
+        nearest.square = None
+        self._holding = nearest
+
+    def _release(self, x_mm: float, y_mm: float) -> None:
+        piece = self._holding
+        if piece is None:
+            return
+        piece.x_mm = x_mm
+        piece.y_mm = y_mm
+        square = self.geometry.mm_to_square(x_mm, y_mm)
+        if square is None:
+            piece.location = "graveyard"
+            piece.square = None
+        else:
+            piece.location = "board"
+            piece.square = square
+        self._holding = None
+
+    def _nearest(self, x_mm: float, y_mm: float, locations: tuple[str, ...]) -> SimPiece | None:
+        best: SimPiece | None = None
+        best_distance = GRASP_RADIUS_MM
+        for piece in self.pieces:
+            if piece.location not in locations:
+                continue
+            distance = math.hypot(piece.x_mm - x_mm, piece.y_mm - y_mm)
+            if distance <= best_distance:
+                best = piece
+                best_distance = distance
+        return best
+
+    def _require(self, square: str) -> SimPiece:
+        piece = self.piece_on(square)
+        if piece is None:
+            raise KeyError(f"no piece on {square}")
+        return piece
+
+    def _load_fen(self, board: chess.Board) -> None:
+        for square, piece in board.piece_map().items():
+            name = chess.square_name(square)
+            x_mm, y_mm, _z = self.geometry.square_center_mm(name)
+            self.pieces.append(
+                SimPiece(
+                    color="white" if piece.color == chess.WHITE else "black",
+                    kind=piece.symbol().lower(),
+                    x_mm=x_mm,
+                    y_mm=y_mm,
+                    square=name,
+                    location="board",
+                )
+            )
+
+
+def _canonical_name_map(robot: Any) -> dict[str, str]:
+    """Map ``"1"`` .. ``"6"`` onto the twin's controllable joint names.
+
+    The picking tutorial imports ``controllable_joint_names`` from
+    ``cyberwave.twin.capabilities``. The uploaded twin source exposes the
+    same list as ``Twin.get_controllable_joint_names`` (often ``_1`` .. ``_6``).
+    Either list is zipped onto the canonical servo ids. A mismatch falls
+    back to sending the canonical ids unchanged.
+    """
+    names: list[str] | None = None
+    try:
+        from cyberwave.twin.capabilities import controllable_joint_names
+
+        discovered = controllable_joint_names(robot)
+        if discovered:
+            names = [str(name) for name in discovered]
+    except Exception:
+        names = None
+    if not names:
+        getter = getattr(robot, "get_controllable_joint_names", None)
+        if callable(getter):
+            try:
+                names = [str(name) for name in getter()]
+            except Exception:
+                names = None
+    if names and len(names) == len(CANONICAL_JOINTS):
+        return dict(zip(CANONICAL_JOINTS, names))
+    return {name: name for name in CANONICAL_JOINTS}
+
+
+def _read_calibration(robot: Any) -> Any:
+    """Follower calibration, from the tutorial handle or the uploaded twin method."""
+    joints = getattr(robot, "joints", None)
+    handle = getattr(joints, "calibration", None) if joints is not None else None
+    if handle is not None and hasattr(handle, "get"):
+        return handle.get(robot_type="follower")
+    getter = getattr(robot, "get_calibration", None)
+    if callable(getter):
+        return getter(robot_type="follower")
+    return None
+
+
+def _calibration_mapping(calibration: Any) -> dict[str, dict[str, float]] | None:
+    if calibration is None:
+        return None
+    data: Any
+    if hasattr(calibration, "to_dict"):
+        data = calibration.to_dict()
+    elif hasattr(calibration, "joint_calibration"):
+        raw = calibration.joint_calibration
+        data = {"joint_calibration": _entries_to_dicts(raw)}
+    elif isinstance(calibration, dict):
+        data = calibration
+    else:
+        return None
+    if not isinstance(data, dict):
+        return None
+    joint_map = data.get("joint_calibration", data.get("joints", data))
+    if not isinstance(joint_map, dict):
+        return None
+    return _entries_to_dicts(joint_map)
+
+
+def _entries_to_dicts(joint_map: Any) -> dict[str, dict[str, float]]:
+    parsed: dict[str, dict[str, float]] = {}
+    if not isinstance(joint_map, dict):
+        return parsed
+    for name, entry in joint_map.items():
+        if hasattr(entry, "to_dict"):
+            entry = entry.to_dict()
+        elif not isinstance(entry, dict):
+            values = {}
+            for key in ("range_min", "range_max", "homing_offset", "drive_mode"):
+                if hasattr(entry, key):
+                    values[key] = getattr(entry, key)
+            entry = values
+        if isinstance(entry, dict) and "range_min" in entry and "range_max" in entry:
+            parsed[str(name)] = {
+                "range_min": float(entry["range_min"]),
+                "range_max": float(entry["range_max"]),
+            }
+    return parsed
+
+
+def _read_joint_radians(robot: Any, name_map: dict[str, str]) -> dict[str, float]:
+    """Encoder radians keyed by the SDK joint name.
+
+    The picking tutorial reads ``robot.joints.get()`` with no arguments and
+    gets ``{sdk_name: radians}``. The uploaded ``JointController.get``
+    requires a joint name and ``get_all`` returns the cached radian dict.
+    A missing read raises. An empty dict is missing, not a confirmed pose.
+    """
+    joints = robot.joints
+    raw: Any = None
+    try:
+        raw = joints.get()
+    except TypeError:
+        raw = None
+    except Exception:
+        # A per-joint get() raises when called with no name. Try the other
+        # read paths before deciding there is no telemetry.
+        raw = None
+    if isinstance(raw, dict) and raw:
+        return {str(name): float(value) for name, value in raw.items()}
+    get_all = getattr(joints, "get_all", None)
+    if callable(get_all):
+        try:
+            raw = get_all()
+        except Exception:
+            raw = None
+        if isinstance(raw, dict) and raw:
+            return {str(name): float(value) for name, value in raw.items()}
+    measured: dict[str, float] = {}
+    missing: list[str] = []
+    for canonical, sdk_name in name_map.items():
+        try:
+            measured[sdk_name] = float(joints.get(sdk_name))
+        except Exception:
+            missing.append(canonical)
+    if missing or not measured:
+        absent = missing or list(name_map)
+        raise RuntimeError(f"no telemetry for {absent}, cannot confirm the move")
+    return measured
+
+
+class CyberwaveRobotBackend:
+    """Phase 2 adapter. Construct it, then :meth:`connect` when a twin should move.
+
+    ``runtime_mode="simulation"`` is forwarded to ``cw.affect``, which starts
+    a billable MuJoCo instance for the twin's environment. Use
+    ``"playground"`` for the free kinematic simulator. Neither is contacted
+    by unit tests that pass a fake client in.
+    """
+
+    def __init__(
+        self,
+        *,
+        twin_id: str | None = None,
+        asset_key: str | None = None,
+        camera_twin_id: str | None = None,
+        runtime_mode: str = "simulation",
+        client: Any = None,
+        robot: Any = None,
+        limits: JointLimits | None = None,
+        encoder_tolerance_deg: float = 5.0,
+    ) -> None:
+        if runtime_mode not in ("simulation", "sim", "mujoco", "playground", "live", "real-world"):
+            raise ValueError(f"unsupported runtime mode {runtime_mode!r}")
+        self.twin_id = twin_id
+        self.asset_key = asset_key
+        self.camera_twin_id = camera_twin_id
+        self.runtime_mode = runtime_mode
+        self.encoder_tolerance_deg = encoder_tolerance_deg
+        self._client = client
+        self._robot = robot
+        self._camera: Any = None
+        self.limits = limits or so101_simulation_limits()
+        self.name_map = {name: name for name in CANONICAL_JOINTS}
+        self.alerts: list[dict[str, Any]] = []
+        self.connected = False
+        self.park_before_capture = True
+        self.frame_attempts = 8
+        self.frame_retry_delay_s = 0.5
+        self._owns_client = client is None
+        self._stopped = False
+        self._previous_sigint: Any = None
+        self._sigint_installed = False
+
+    @property
+    def client(self) -> Any:
+        if self._client is None:
+            raise RuntimeError("CyberwaveRobotBackend.connect() has not been called")
+        return self._client
+
+    def connect(self) -> None:
+        """Open the SDK client, resolve the twin, and ``affect`` the runtime.
+
+        Billable when ``runtime_mode`` is a MuJoCo profile. ``Cyberwave()``
+        is constructed with no ``workspace_id``: passing one made the SO-101
+        catalog lookup fail with "asset not found". ``CYBERWAVE_WORKSPACE_ID``
+        is hidden for that call for the same reason, then restored.
+
+        Joint names come from the twin. Follower calibration replaces the
+        catalog stops when it actually contains ranges. A fresh simulated
+        twin returns an empty calibration, and the catalog URDF limits stay.
+        """
+        if self._client is None:
+            self._client = open_cyberwave_client()
+            self._owns_client = True
+        if self._robot is None:
+            kwargs: dict[str, Any] = {}
+            if self.twin_id:
+                kwargs["twin_id"] = self.twin_id
+            else:
+                kwargs["asset_key"] = self.asset_key or "the-robot-studio/so101"
+            self._robot = self._client.twin(**kwargs)
+        self._client.affect(self.runtime_mode)
+        if self.camera_twin_id:
+            self._camera = self._client.twin(twin_id=self.camera_twin_id)
+        self.name_map = _canonical_name_map(self._robot)
+        try:
+            calibration = _read_calibration(self._robot)
+            mapping = _calibration_mapping(calibration)
+        except Exception:
+            mapping = None
+        if mapping:
+            self.limits = limits_from_calibration_dict(mapping)
+        else:
+            self.limits = so101_simulation_limits()
+        self.connected = True
+        if self._owns_client and self.runtime_mode in ("simulation", "sim", "mujoco"):
+            self._install_shutdown_hooks()
+
+    def move_joints(self, joints_deg: dict[str, float], *, verify: bool = True) -> None:
+        """Command a pose in canonical degrees and, by default, read the encoders back."""
+        if self._robot is None:
+            raise RuntimeError("CyberwaveRobotBackend.connect() has not been called")
+        commanded = self.limits.clamp(joints_deg)
+        for name in CANONICAL_JOINTS:
+            if name not in commanded:
+                continue
+            sdk_name = self.name_map.get(name, name)
+            self._robot.joints.set(sdk_name, float(commanded[name]), degrees=True)
+        if verify:
+            self._require_encoders({name: commanded[name] for name in commanded if name in CANONICAL_JOINTS})
+
+    def park(self) -> None:
+        """Swing the arm off to +x so it is not under the overhead camera."""
+        self.move_joints(PARKED_POSE_DEG)
+
+    def execute(self, trajectory: Trajectory) -> None:
+        if self._robot is None:
+            raise RuntimeError("CyberwaveRobotBackend.connect() has not been called")
+        last: dict[str, float] | None = None
+        for pose in trajectory.poses:
+            commanded = self.limits.clamp(pose.joints)
+            for name in CANONICAL_JOINTS:
+                sdk_name = self.name_map.get(name, name)
+                # degrees=True is required: the tutorial SDK treats a bare
+                # number as radians, so 30 degrees would go out as 30 radians.
+                self._robot.joints.set(sdk_name, float(commanded[name]), degrees=True)
+            last = commanded
+            if pose.event is not None:
+                self._require_encoders(commanded)
+        if last is not None:
+            self._require_encoders(last)
+
+    def capture_frame(self) -> np.ndarray:
+        """One overhead frame as RGB, taken from the parked pose.
+
+        MuJoCo's first ``latest-frame`` call often 404s with "no frame
+        available" until the sim is serving. That error is retried.
+        Simulated frames come back 640×360; any 3-channel array is accepted.
+        SDK arrays are BGR and are swapped to RGB. The arm is parked first
+        because the all-zero pose sticks straight up under the camera and
+        hides the board.
+        """
+        source = self._camera if self._camera is not None else self._robot
+        if source is None:
+            raise RuntimeError("CyberwaveRobotBackend.connect() has not been called")
+        if self.park_before_capture:
+            self.park()
+        frame = _grab_frame_with_retry(
+            source,
+            attempts=self.frame_attempts,
+            delay_s=self.frame_retry_delay_s,
+        )
+        if frame.ndim == 3 and frame.shape[2] == 3:
+            return np.ascontiguousarray(frame[..., ::-1])
+        return frame
+
+    def close(self) -> None:
+        """Stop the MuJoCo run, once. Safe to call from ``finally`` and from atexit."""
+        if self._stopped:
+            return
+        self._stopped = True
+        self._restore_sigint()
+        self._stop_simulation()
+
+    def _stop_simulation(self) -> None:
+        if self._client is None or self.runtime_mode not in ("simulation", "sim", "mujoco"):
+            return
+        environments = getattr(self._client, "environments", None)
+        simulations = getattr(environments, "simulations", None)
+        if simulations is None or not hasattr(simulations, "get_active"):
+            return
+        env_id = getattr(getattr(self._client, "config", None), "environment_id", None)
+        if not env_id and self._robot is not None:
+            env_id = getattr(self._robot, "environment_id", None)
+        if not env_id:
+            return
+        try:
+            active = simulations.get_active(env_id)
+        except Exception:
+            return
+        if active is not None and hasattr(active, "stop"):
+            try:
+                active.stop()
+            except Exception:
+                return
+
+    def _install_shutdown_hooks(self) -> None:
+        if self._sigint_installed:
+            return
+        self._previous_sigint = signal.getsignal(signal.SIGINT)
+
+        def _on_sigint(signum: int, frame: Any) -> None:
+            self.close()
+            previous = self._previous_sigint
+            if callable(previous) and previous not in (signal.SIG_DFL, signal.SIG_IGN):
+                previous(signum, frame)
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGINT, _on_sigint)
+        atexit.register(self.close)
+        self._sigint_installed = True
+
+    def _restore_sigint(self) -> None:
+        if not self._sigint_installed:
+            return
+        signal.signal(signal.SIGINT, self._previous_sigint)
+        self._sigint_installed = False
+
+    def raise_alert(self, alert: dict[str, Any]) -> None:
+        if self._robot is None:
+            raise RuntimeError("CyberwaveRobotBackend.connect() has not been called")
+        payload = dict(alert)
+        payload["source_type"] = _source_type_for_mode(self.runtime_mode)
+        self.alerts.append(payload)
+        # alerts.create has no `message` argument; details belong in description.
+        self._robot.alerts.create(
+            name=payload["name"],
+            description=payload.get("description", ""),
+            alert_type=payload.get("alert_type", ""),
+            severity=payload.get("severity", "warning"),
+            category=payload.get("category", "business"),
+            source_type=payload["source_type"],
+        )
+
+    def joint_degrees(self) -> dict[str, float]:
+        if self._robot is None:
+            raise RuntimeError("CyberwaveRobotBackend.connect() has not been called")
+        radians = _read_joint_radians(self._robot, self.name_map)
+        inverse = {sdk: canonical for canonical, sdk in self.name_map.items()}
+        return {
+            inverse.get(name, name): math.degrees(value) for name, value in radians.items()
+        }
+
+    def verify_encoders(self, expected_deg: dict[str, float]) -> dict[str, float]:
+        """Return joints whose readback disagrees by more than the tolerance.
+
+        Raises when telemetry is missing. An empty dict means the arm is
+        where it was commanded, within ``encoder_tolerance_deg``.
+        """
+        if self._robot is None:
+            raise RuntimeError("CyberwaveRobotBackend.connect() has not been called")
+        measured = self.joint_degrees()
+        missing = [name for name in expected_deg if name not in measured]
+        if missing:
+            raise RuntimeError(f"no telemetry for {missing}, cannot confirm the move")
+        return {
+            name: measured[name] - want
+            for name, want in expected_deg.items()
+            if abs(measured[name] - want) > self.encoder_tolerance_deg
+        }
+
+    def _require_encoders(self, expected_deg: dict[str, float]) -> None:
+        drift = self.verify_encoders(expected_deg)
+        if drift:
+            detail = ", ".join(f"{name}={error:+.2f}°" for name, error in sorted(drift.items()))
+            raise RuntimeError(f"encoder drift after command: {detail}")
+
+
+def open_cyberwave_client() -> Any:
+    """``Cyberwave()`` with no workspace id.
+
+    Passing ``workspace_id`` (or leaving ``CYBERWAVE_WORKSPACE_ID`` set, which
+    the SDK copies into the client) made ``the-robot-studio/so101`` resolve
+    as "asset not found". The variable is restored after construction.
+    """
+    saved = os.environ.pop("CYBERWAVE_WORKSPACE_ID", None)
+    try:
+        from cyberwave import Cyberwave
+
+        return Cyberwave()
+    finally:
+        if saved is not None:
+            os.environ["CYBERWAVE_WORKSPACE_ID"] = saved
+
+
+def _grab_frame(source: Any) -> Any:
+    if hasattr(source, "capture_frame"):
+        return source.capture_frame("numpy")
+    if hasattr(source, "get_frame"):
+        return source.get_frame("numpy")
+    camera = getattr(source, "camera", None)
+    if camera is not None and hasattr(camera, "read"):
+        return camera.read()
+    raise RuntimeError("twin has no capture_frame, get_frame, or camera.read")
+
+
+def _missing_frame(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return "404" in text or "no frame" in text or "not available" in text
+
+
+def _grab_frame_with_retry(source: Any, *, attempts: int, delay_s: float) -> np.ndarray:
+    last: BaseException | None = None
+    for attempt in range(max(1, attempts)):
+        try:
+            frame = _grab_frame(source)
+        except Exception as exc:
+            last = exc
+            if _missing_frame(exc) and attempt + 1 < attempts:
+                if delay_s > 0:
+                    time.sleep(delay_s)
+                continue
+            raise
+        if isinstance(frame, np.ndarray) and frame.size:
+            return frame
+        last = RuntimeError("no frame available")
+        if attempt + 1 < attempts and delay_s > 0:
+            time.sleep(delay_s)
+    raise RuntimeError(f"no frame available after {attempts} attempts") from last
+
+
+def _source_type_for_mode(mode: str) -> str:
+    if mode in ("live", "real-world", "real"):
+        return "edge"
+    return "simulation"

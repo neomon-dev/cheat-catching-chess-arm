@@ -1,0 +1,155 @@
+"""Closed loop on rendered frames: reply, sabotage, and a slipped grasp."""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import chess
+
+from chess_arm.controller import DEFAULT_FEN, build_offline_cell
+from chess_arm.metrics import TrialMetrics
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_legal_reply_then_illegal_displaced_and_stolen_on_pixels():
+    cell = build_offline_cell(DEFAULT_FEN, force_backend="minimax", depth=2, seed=2)
+    cell.robot.relocate("e2", "e4")
+    legal = cell.controller.settle_human_turn()
+    assert legal.ok and legal.kind == "legal_move"
+    assert legal.move_uci == "e2e4"
+    assert legal.reply_uci
+    arrived = cell.engine.board.piece_at(chess.parse_square(legal.reply_uci[2:4]))
+    assert arrived is not None and arrived.piece_type == chess.KING
+    assert cell.robot.piece_on("e2") is None
+    assert cell.robot.piece_on("e4") is not None
+
+    cell.robot.relocate("e4", "c4")
+    illegal = cell.controller.settle_human_turn()
+    assert illegal.ok and illegal.kind == "illegal_move"
+    assert illegal.alert_types == ["cheating_detected"]
+    assert cell.robot.piece_on("e4") is not None
+    assert cell.robot.piece_on("c4") is None
+    assert cell.engine.piece_at("e4").kind == "p"
+
+    king = chess.square_name(cell.engine.board.king(chess.BLACK))
+    cell.robot.nudge(king, 7.5, 0.0)
+    displaced = cell.controller.settle_human_turn()
+    assert displaced.ok and displaced.kind == "displaced_piece"
+    assert displaced.alert_types == ["piece_displaced"]
+    piece = cell.robot.piece_on(king)
+    centre = cell.geometry.square_center_mm(king)
+    assert abs(piece.x_mm - centre[0]) < 2.0
+    assert abs(piece.y_mm - centre[1]) < 2.0
+
+    cell.robot.steal("e4")
+    stolen = cell.controller.settle_human_turn()
+    assert stolen.ok and stolen.kind == "stolen_piece"
+    assert stolen.alert_types == ["piece_missing"]
+    assert cell.robot.piece_on("e4").color == "white"
+    assert cell.metrics.move_success_rate == 1.0
+    assert cell.metrics.recovery_rate == 1.0
+    assert cell.metrics.retries == 0
+
+
+def test_second_look_retries_once_after_a_grasp_slip():
+    cell = build_offline_cell(DEFAULT_FEN, force_backend="minimax", seed=3)
+    cell.robot.relocate("e2", "e4")
+    cell.robot.inject_grasp_slips(1)
+    result = cell.controller.settle_human_turn()
+    assert result.ok
+    assert result.retries == 1
+    assert cell.robot.slips == 1
+    assert cell.metrics.retries == 1
+    assert cell.engine.board.king(chess.BLACK) != chess.E8
+    assert cell.metrics.move_success_rate == 1.0
+
+
+def test_persistent_slip_alerts_and_does_not_invent_the_reply():
+    cell = build_offline_cell(DEFAULT_FEN, force_backend="minimax", seed=4)
+    cell.robot.relocate("e2", "e4")
+    cell.robot.inject_grasp_slips(4)
+    result = cell.controller.settle_human_turn()
+    assert not result.ok
+    assert result.retries == 1
+    assert "manipulation_failed" in result.alert_types
+    assert cell.engine.board.king(chess.BLACK) == chess.E8
+    assert cell.engine.piece_at("e4") is not None
+    assert cell.metrics.move_success_rate == 0.0
+
+
+def test_empty_spare_tray_halts_for_a_human():
+    cell = build_offline_cell(
+        DEFAULT_FEN,
+        spares=(("black", "p"),),
+        force_backend="minimax",
+        seed=5,
+    )
+    cell.robot.steal("e2")
+    result = cell.controller.settle_human_turn()
+    assert result.kind == "stolen_piece"
+    assert not result.ok
+    assert result.alert_types == ["piece_missing"]
+    assert cell.robot.piece_on("e2") is None
+    assert any("human" in line for line in result.trace)
+    assert cell.metrics.recovery_rate == 0.0
+
+
+def test_unreachable_top_move_is_skipped(monkeypatch):
+    cell = build_offline_cell(DEFAULT_FEN, force_backend="minimax", seed=6)
+    cell.robot.relocate("e2", "e4")
+    board = cell.engine.board.copy()
+    board.push(chess.Move.from_uci("e2e4"))
+    legal = list(board.legal_moves)
+    blocked, reachable = legal[0], legal[1]
+
+    def ranked():
+        return [blocked, reachable]
+
+    def only_the_second(board, move, trays):
+        return move == reachable
+
+    monkeypatch.setattr(cell.engine, "ranked_moves", ranked)
+    monkeypatch.setattr(cell.planner, "move_is_reachable", only_the_second)
+    result = cell.controller.settle_human_turn()
+    assert result.ok
+    assert result.reply_uci == reachable.uci()
+    assert any("outside the arm workspace" in line for line in result.trace)
+
+
+def test_metrics_json_and_markdown(tmp_path):
+    metrics = TrialMetrics()
+    metrics.record_engine_move(True)
+    metrics.record_cheat("illegal_move", "illegal_move")
+    metrics.record_cheat("stolen_piece", "displaced_piece")
+    metrics.record_recovery(True)
+    metrics.record_retry()
+    payload = metrics.to_dict()
+    assert payload["move_success_rate"] == 1.0
+    assert payload["cheat_detection_accuracy"] == 0.5
+    assert payload["retry_count"] == 1
+    metrics.write_json(tmp_path / "trial.json")
+    metrics.write_markdown(tmp_path / "trial.md")
+    text = (tmp_path / "trial.md").read_text(encoding="utf-8")
+    assert "Cheat-detection accuracy" in text
+    assert "50%" in text
+    assert "Retry count" in text
+
+
+def test_demo_script_prints_a_clean_summary():
+    completed = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "demo_offline.py")],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
+    output = completed.stdout
+    assert "legal move" in output
+    assert "cheating_detected" in output
+    assert "piece_displaced" in output
+    assert "piece_missing" in output
+    assert "Cheat-detection accuracy" in output
+    assert "100% (3/3)" in output
+    assert "100% (1/1)" in output
