@@ -161,6 +161,7 @@ def main() -> int:
     backend = CyberwaveRobotBackend(
         twin_id=scene["arm_twin_id"],
         camera_twin_id=scene["camera_twin_id"],
+        environment_id=scene["environment_id"],
         runtime_mode="simulation",
     )
     try:

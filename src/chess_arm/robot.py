@@ -392,6 +392,7 @@ class CyberwaveRobotBackend:
         twin_id: str | None = None,
         asset_key: str | None = None,
         camera_twin_id: str | None = None,
+        environment_id: str | None = None,
         runtime_mode: str = "simulation",
         client: Any = None,
         robot: Any = None,
@@ -403,6 +404,7 @@ class CyberwaveRobotBackend:
         self.twin_id = twin_id
         self.asset_key = asset_key
         self.camera_twin_id = camera_twin_id
+        self.environment_id = environment_id
         self.runtime_mode = runtime_mode
         self.encoder_tolerance_deg = encoder_tolerance_deg
         self._client = client
@@ -448,7 +450,21 @@ class CyberwaveRobotBackend:
             else:
                 kwargs["asset_key"] = self.asset_key or "the-robot-studio/so101"
             self._robot = self._client.twin(**kwargs)
-        self._client.affect(self.runtime_mode)
+        env_id = (
+            self.environment_id
+            or getattr(self._robot, "environment_id", None)
+            or getattr(getattr(self._client, "config", None), "environment_id", None)
+        )
+        if env_id:
+            self.environment_id = env_id
+            try:
+                self._client.affect(self.runtime_mode, environment_id=env_id)
+            except TypeError:
+                self._client.affect(self.runtime_mode)
+            if self.runtime_mode in ("simulation", "sim", "mujoco"):
+                self._ensure_simulation_active(env_id)
+        else:
+            self._client.affect(self.runtime_mode)
         if self.camera_twin_id:
             self._camera = self._client.twin(twin_id=self.camera_twin_id)
         self.name_map = _canonical_name_map(self._robot)
@@ -514,11 +530,26 @@ class CyberwaveRobotBackend:
             raise RuntimeError("CyberwaveRobotBackend.connect() has not been called")
         if self.park_before_capture:
             self.park()
-        frame = _grab_frame_with_retry(
-            source,
-            attempts=self.frame_attempts,
-            delay_s=self.frame_retry_delay_s,
-        )
+        twins_api = getattr(self._client, "twins", None) if self._client is not None else None
+        cam_id = self.camera_twin_id or getattr(source, "uuid", None) or getattr(source, "id", None)
+        if (
+            self.runtime_mode in ("simulation", "sim", "mujoco")
+            and twins_api is not None
+            and hasattr(twins_api, "get_latest_frame")
+            and cam_id
+        ):
+            frame = _grab_sim_frame_with_retry(
+                twins_api,
+                str(cam_id),
+                attempts=max(self.frame_attempts, 10),
+                delay_s=max(self.frame_retry_delay_s, 1.5),
+            )
+        else:
+            frame = _grab_frame_with_retry(
+                source,
+                attempts=self.frame_attempts,
+                delay_s=self.frame_retry_delay_s,
+            )
         if frame.ndim == 3 and frame.shape[2] == 3:
             return np.ascontiguousarray(frame[..., ::-1])
         return frame
@@ -531,6 +562,23 @@ class CyberwaveRobotBackend:
         self._restore_sigint()
         self._stop_simulation()
 
+    def _ensure_simulation_active(self, env_id: str) -> None:
+        environments = getattr(self._client, "environments", None)
+        simulations = getattr(environments, "simulations", None)
+        if simulations is None or not hasattr(simulations, "start"):
+            return
+        active = None
+        if hasattr(simulations, "get_active"):
+            try:
+                active = simulations.get_active(env_id)
+            except Exception:
+                active = None
+        if active is None:
+            sim = simulations.start(env_id, backend="mujoco", duration=300)
+            if hasattr(sim, "wait_until_active"):
+                sim.wait_until_active()
+            time.sleep(3.0)
+
     def _stop_simulation(self) -> None:
         if self._client is None or self.runtime_mode not in ("simulation", "sim", "mujoco"):
             return
@@ -538,7 +586,7 @@ class CyberwaveRobotBackend:
         simulations = getattr(environments, "simulations", None)
         if simulations is None or not hasattr(simulations, "get_active"):
             return
-        env_id = getattr(getattr(self._client, "config", None), "environment_id", None)
+        env_id = self.environment_id or getattr(getattr(self._client, "config", None), "environment_id", None)
         if not env_id and self._robot is not None:
             env_id = getattr(self._robot, "environment_id", None)
         if not env_id:
@@ -682,3 +730,39 @@ def _source_type_for_mode(mode: str) -> str:
     if mode in ("live", "real-world", "real"):
         return "edge"
     return "simulation"
+
+
+def _grab_sim_frame_with_retry(
+    twins_api: Any,
+    twin_id: str,
+    *,
+    attempts: int,
+    delay_s: float,
+) -> np.ndarray:
+    import cv2
+
+    last: BaseException | None = None
+    for attempt in range(max(1, attempts)):
+        try:
+            raw = twins_api.get_latest_frame(
+                twin_id,
+                source_type="sim",
+                _request_timeout=(10, 30),
+            )
+        except Exception as exc:
+            last = exc
+            if _missing_frame(exc) and attempt + 1 < attempts:
+                if delay_s > 0:
+                    time.sleep(delay_s)
+                continue
+            raise
+        if isinstance(raw, (bytes, bytearray)) and raw:
+            img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+            if isinstance(img, np.ndarray) and img.size:
+                return img
+        elif isinstance(raw, np.ndarray) and raw.size:
+            return raw
+        last = RuntimeError("no frame available")
+        if attempt + 1 < attempts and delay_s > 0:
+            time.sleep(delay_s)
+    raise RuntimeError(f"no sim frame available after {attempts} attempts") from last
