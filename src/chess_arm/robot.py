@@ -893,7 +893,20 @@ class SimGraspAssist:
     def surface_z(self, x_mm: float, y_mm: float) -> float:
         return self.board_z_m if self.on_board(x_mm, y_mm) else self.table_z_m
 
-    def move(self, twin_id: str, x_mm: float, y_mm: float, z_m: float | None = None) -> None:
+    def move(
+        self,
+        twin_id: str,
+        x_mm: float,
+        y_mm: float,
+        z_m: float | None = None,
+        *,
+        teleport_only: bool = False,
+    ) -> None:
+        """Place a piece twin upright at ``(x_mm, y_mm)``.
+
+        ``teleport_only`` skips the stored-placement ``edit_position`` write,
+        for re-settling pieces whose stored placement is already correct.
+        """
         z = self.surface_z(x_mm, y_mm) if z_m is None else z_m
         twin_id = str(twin_id)
         x_m, y_m = x_mm / 1000.0, y_mm / 1000.0
@@ -907,8 +920,9 @@ class SimGraspAssist:
                     "rotation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
                 },
             )
-        # Stored placement, used when the next simulation starts.
-        self.client.twin(twin_id=twin_id).edit_position(x=x_m, y=y_m, z=z)
+        if not teleport_only:
+            # Stored placement, used when the next simulation starts.
+            self.client.twin(twin_id=twin_id).edit_position(x=x_m, y=y_m, z=z)
         self.positions[str(twin_id)] = (float(x_mm), float(y_mm))
         if self.settle_s > 0:
             time.sleep(self.settle_s)
@@ -935,18 +949,28 @@ class SimGraspAssist:
         self._recent.clear()
 
     def settle_recent(self) -> None:
-        """Re-place recently released pieces upright after the arm has parked clear."""
-        if not self._recent:
-            return
-        pending = list(self._recent)
+        """Stand every tracked piece upright on its tracked spot after the arm parks.
+
+        Over live MQTT the arm keeps swinging for a moment after the last
+        joint command, and while it sweeps across the board it can brush a
+        neighbouring piece and tip it over, not only the piece it just put
+        down. So after waiting for the arm to clear, every tracked piece
+        twin (board pieces and spares) is teleported back to where the
+        assist knows it is, upright. Only the pieces released in this
+        trajectory get the stored-placement ``edit_position`` write; the
+        rest are re-teleported in the running simulation only.
+        """
+        moved = {twin_id for twin_id, _x, _y in self._recent}
         self._recent.clear()
+        if not moved:
+            return
         if self.settle_s > 0:
             time.sleep(self.settle_s)
         saved_settle = self.settle_s
         self.settle_s = 0.0
         try:
-            for twin_id, x_mm, y_mm in pending:
-                self.move(twin_id, x_mm, y_mm)
+            for twin_id, (x_mm, y_mm) in list(self.positions.items()):
+                self.move(twin_id, x_mm, y_mm, teleport_only=twin_id not in moved)
         finally:
             self.settle_s = saved_settle
         if self.settle_s > 0:

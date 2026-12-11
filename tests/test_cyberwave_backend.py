@@ -426,3 +426,37 @@ def test_grasp_assist_uses_table_height_off_the_board_and_ignores_empty_grasps()
     assert any(e[0] == "teleport" and e[1] == "spare" and np.allclose(e[2:], (0.0333, -0.1906, 0.0043)) for e in client.log)
     assist.move("pawn", 142.8, -119.1)
     assert ("teleport", "pawn", 0.1428, -0.1191, 0.0018) in client.log
+
+
+class _RotationTeleportApi(_FakeTeleportApi):
+    def src_app_api_twins_teleport_twin_in_simulation(self, twin_id, body):
+        super().src_app_api_twins_teleport_twin_in_simulation(twin_id, body)
+        r = body["rotation"]
+        self.log.append(("rotation", twin_id, r["w"], r["x"], r["y"], r["z"]))
+
+
+def test_settle_recent_stands_every_tracked_piece_upright_after_a_trajectory():
+    client = _FakeClient()
+    client.twins = types.SimpleNamespace(api=_RotationTeleportApi(client.log))
+    assist = _assist(client)
+    assist.begin_trajectory()
+    assist.on_event("grasp", 34.0, -141.0)
+    assist.on_event("release", 33.3, -190.6)
+    client.log.clear()
+
+    assist.settle_recent()
+
+    teleports = [e for e in client.log if e[0] == "teleport"]
+    assert sorted(e[1] for e in teleports) == ["pawn", "spare"]
+    assert ("teleport", "pawn", 0.0333, -0.1906, 0.0043) in teleports
+    assert ("teleport", "spare", -0.1012, -0.1191, 0.0018) in teleports
+    rotations = [e for e in client.log if e[0] == "rotation"]
+    assert len(rotations) == 2 and all(e[2:] == (1.0, 0.0, 0.0, 0.0) for e in rotations)
+    # Only the piece the arm moved gets the stored-placement write.
+    assert [e for e in client.log if e[0] == "edit"] == [("edit", "pawn", 0.0333, -0.1906, 0.0043)]
+    assert assist.positions == {"pawn": (33.3, -190.6), "spare": (-101.2, -119.1)}
+
+    # Nothing released since: no trajectory to settle after.
+    client.log.clear()
+    assist.settle_recent()
+    assert client.log == []
