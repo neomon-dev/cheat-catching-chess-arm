@@ -153,3 +153,29 @@ def test_demo_script_prints_a_clean_summary():
     assert "Cheat-detection accuracy" in output
     assert "100% (3/3)" in output
     assert "100% (1/1)" in output
+
+
+def test_opponent_piece_moved_on_whites_turn_is_flagged_and_restored():
+    from chess_arm.controller import build_offline_cell
+
+    cell = build_offline_cell("4k3/4p3/8/8/8/8/4P3/4K3 w - - 0 1", depth=2)
+    cell.robot.relocate("e7", "e5")
+    result = cell.controller.settle_human_turn()
+    assert result.kind == "illegal_move" and result.ok
+    assert result.alert_types == ["cheating_detected"]
+    assert any("Opponent piece moved on white's turn" in line for line in result.trace) or \
+        "opponent piece moved" in result.trace[0]
+    assert cell.robot.piece_on("e7") is not None and cell.robot.piece_on("e5") is None
+
+
+def test_extra_piece_on_an_empty_square_is_removed_to_the_tray():
+    from chess_arm.controller import build_offline_cell
+
+    cell = build_offline_cell("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1", depth=2)
+    cell.robot.add("d4", "white")
+    result = cell.controller.settle_human_turn()
+    assert result.kind == "extra_piece" and result.ok
+    assert result.alert_types == ["cheating_detected"]
+    assert "extra white piece placed on d4" in result.trace[0]
+    assert cell.robot.piece_on("d4") is None
+    assert cell.robot.alerts[-1]["name"] == "Extra piece placed on d4"

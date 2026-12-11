@@ -28,6 +28,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PIECE_SETTLE_S = 1.5
+FRAMES_DIR = ROOT / "artifacts" / "live_frames"
+# Piece heights (m) from make_assets.py, for carrying a piece just under the jaws.
+PIECE_HEIGHT_M = {"king": 0.042, "queen": 0.040, "rook": 0.034, "bishop": 0.036, "knight": 0.034, "pawn": 0.0283}
+KIND_NAME = {"k": "king", "q": "queen", "r": "rook", "b": "bishop", "n": "knight", "p": "pawn"}
 sys.path.insert(0, str(ROOT / "src"))
 
 import chess
@@ -39,7 +43,7 @@ from chess_arm.kinematics import E4_HOVER_60_MM_DEG, PARKED_POSE_DEG, solve_ik
 from chess_arm.metrics import TrialMetrics
 from chess_arm.planner import GRIPPER_OPEN_DEG, GRIPPER_SHUT_DEG, Planner, TrayState
 from chess_arm.robot import CyberwaveRobotBackend, SimGraspAssist
-from chess_arm.vision import board_view_clear, scene_homography
+from chess_arm.vision import annotate_observation, board_view_clear, scene_homography
 
 
 def _require_key() -> None:
@@ -106,10 +110,16 @@ def build_grasp_assist(backend: CyberwaveRobotBackend, scene: dict, geometry) ->
     def on_board(x_mm: float, y_mm: float) -> bool:
         return left <= x_mm <= right and far <= y_mm <= near
 
+    heights: dict[str, float] = {}
+    for info in scene["piece_twin_ids"].values():
+        heights[info["twin_id"]] = PIECE_HEIGHT_M.get(info["piece"].split("_")[-1], 0.034)
+    for info in scene.get("spare_twin_ids", {}).values():
+        heights[info["twin_id"]] = PIECE_HEIGHT_M.get(KIND_NAME.get(info.get("kind", "p"), "pawn"), 0.034)
     table = scene.get("table", {})
     return SimGraspAssist(
         backend.client,
         positions,
+        piece_heights_m=heights,
         on_board=on_board,
         board_z_m=piece_base_z_m(scene),
         table_z_m=float(table.get("piece_rest_z_m", 0.0018)),
@@ -172,14 +182,14 @@ def run_demo_sequence(controller: ClosedLoopController, assist: SimGraspAssist, 
     x_mm, y_mm, _z = geometry.square_center_mm("e4")
     human_move("e2", x_mm, y_mm)
     results["legal"] = controller.settle_human_turn()
-    _print_turn("legal e2e4", results["legal"])
+    _print_turn("legal e2e4", results["legal"], controller)
     if not results["legal"].ok:
         return results
 
     x_mm, y_mm, _z = geometry.square_center_mm("c4")
     human_move("e4", x_mm, y_mm)
     results["illegal"] = controller.settle_human_turn()
-    _print_turn("illegal e4c4", results["illegal"])
+    _print_turn("illegal e4c4", results["illegal"], controller)
 
     king = chess.square_name(engine.board.king(chess.BLACK))
     kx, ky, _z = geometry.square_center_mm(king)
@@ -188,17 +198,19 @@ def run_demo_sequence(controller: ClosedLoopController, assist: SimGraspAssist, 
     # e8 and reads 6.7 mm off centre (threshold 6 mm).
     human_move(king, kx, ky - 12.0)
     results["displaced"] = controller.settle_human_turn()
-    _print_turn(f"displaced king ({king})", results["displaced"])
+    _print_turn(f"displaced king ({king})", results["displaced"], controller)
 
-    pawn = next(
+    white_pawns = [
         chess.square_name(sq)
         for sq, piece in engine.board.piece_map().items()
         if piece.piece_type == chess.PAWN and piece.color == chess.WHITE
-    )
+    ]
+    # The pawn the human just pushed (e4) is the one the thief takes.
+    pawn = "e4" if "e4" in white_pawns else white_pawns[0]
     # The thief sets the pawn down on the table beyond the h-file, out of the overhead view.
     human_move(pawn, 300.0, -40.0)
     results["stolen"] = controller.settle_human_turn()
-    _print_turn(f"stolen pawn ({pawn})", results["stolen"])
+    _print_turn(f"stolen pawn ({pawn})", results["stolen"], controller)
     return results
 
 
@@ -255,6 +267,7 @@ def live_interactive(backend: CyberwaveRobotBackend, scene: dict) -> int:
         "  move <from> <to>  (e.g. move e2 e4, move e4 c4)\n"
         "  nudge <sq>        (e.g. nudge e8)\n"
         "  remove <sq>       (e.g. remove e4)\n"
+        "  add <sq>          (sneak the spare pawn onto an empty square, e.g. add d4)\n"
         "  reset | quit"
     )
 
@@ -292,27 +305,98 @@ def live_interactive(backend: CyberwaveRobotBackend, scene: dict) -> int:
             elif parts and parts[0] == "remove" and len(parts) == 2:
                 assist.move(twin_on(parts[1]), 300.0, -40.0)
                 label = f"remove {parts[1]}"
+            elif parts and parts[0] == "add" and len(parts) == 2:
+                spares = list(scene.get("spare_twin_ids", {}).values())
+                if not spares:
+                    raise ValueError("no spare piece twin to add")
+                x_mm, y_mm, _z = geometry.square_center_mm(parts[1])
+                if assist.nearest(x_mm, y_mm) is not None:
+                    raise ValueError(f"{parts[1]} is not empty")
+                spare = spares[0]
+                sx, sy = assist.positions.get(spare["twin_id"], (spare["x_mm"], spare["y_mm"]))
+                if assist.on_board(sx, sy):
+                    raise ValueError("the spare piece is already on the board")
+                assist.move(spare["twin_id"], x_mm, y_mm)
+                label = f"add {parts[1]}"
             elif not parts:
                 turn += 1
                 label = f"browser turn {turn}"
             else:
-                print("unrecognized command; press Enter after moving in Cyberwave, or use move/nudge/remove/reset/quit")
+                print("unrecognized command; press Enter after moving in Cyberwave, or use move/nudge/remove/add/reset/quit")
                 continue
         except (ValueError, KeyError) as exc:
             print(f"error: {exc}")
             continue
 
         result = controller.settle_human_turn()
-        _print_turn(label, result)
+        _print_turn(label, result, controller)
 
     print(metrics.to_markdown())
     return 0
 
 
-def _print_turn(title: str, result) -> None:
+_saved_turns = {"count": 0}
+
+
+def save_turn_frame(controller: ClosedLoopController, title: str, result) -> Path | None:
+    """Annotated overhead PNGs for one turn under ``artifacts/live_frames/``.
+
+    ``NN_<title>.png`` is the first look (what the camera saw, with the
+    verdict); ``NN_<title>_after.png`` is the final second look.
+    """
+    if controller.turn_frame is None or controller.turn_observation is None:
+        return None
+    import cv2
+
+    FRAMES_DIR.mkdir(parents=True, exist_ok=True)
+    _saved_turns["count"] += 1
+    slug = "".join(ch if ch.isalnum() else "_" for ch in title.lower()).strip("_")
+    stem = FRAMES_DIR / f"{_saved_turns['count']:02d}_{slug}"
+    verdict = controller.turn_verdict
+    alert = verdict.alert["name"] if verdict is not None and verdict.alert else None
+    lines = [f"verdict: {result.kind}  ok={result.ok}  retries={result.retries}"]
+    if result.move_uci:
+        lines.append(f"human {result.move_uci}" + (f"  ->  engine reply {result.reply_uci}" if result.reply_uci else ""))
+    if verdict is not None:
+        lines.append(verdict.detail)
+    image = annotate_observation(
+        controller.turn_frame,
+        controller.homography,
+        controller.geometry,
+        controller.turn_observation,
+        title,
+        lines,
+        expected=controller.turn_expected,
+        offset_threshold_mm=controller.offset_threshold_mm,
+        alert=alert,
+    )
+    path = stem.with_suffix(".png")
+    cv2.imwrite(str(path), image[..., ::-1])
+    if controller.last_frame is not None and controller.last_observation is not None:
+        after = annotate_observation(
+            controller.last_frame,
+            controller.homography,
+            controller.geometry,
+            controller.last_observation,
+            f"{title}: after",
+            [result.trace[-1] if result.trace else ""],
+        )
+        cv2.imwrite(str(stem.parent / f"{stem.name}_after.png"), after[..., ::-1])
+    return path
+
+
+def _print_turn(title: str, result, controller: ClosedLoopController | None = None) -> None:
     print(title)
     for line in result.trace:
         print(f"  {line}")
+    if controller is not None:
+        try:
+            path = save_turn_frame(controller, title, result)
+        except Exception as exc:  # an overlay must never break a live run
+            print(f"  (annotated frame not saved: {exc})")
+            return
+        if path is not None:
+            print(f"  annotated frame: {path}")
 
 
 def main() -> int:

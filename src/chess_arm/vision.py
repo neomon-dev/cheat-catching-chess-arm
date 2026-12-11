@@ -456,14 +456,15 @@ def board_ring_occlusion(
     homography: PlanarHomography,
     geometry: BoardGeometry,
     *,
-    ring_offset_mm: float = 5.0,
+    ring_offset_mm: float = 3.5,
     samples_per_side: int = 64,
     deviation: float = 60.0,
 ) -> float:
     """Fraction of the board frame ring that does not look like the frame.
 
     The ring runs ``ring_offset_mm`` outside the 8×8 playing area, on the
-    walnut frame. Nothing belongs there, so anything that differs strongly
+    walnut frame, inside the ivory ``a–h`` / ``1–8`` coordinates (which
+    start about 5.8 mm out). Nothing belongs there, so anything that differs strongly
     from the ring's median colour is the arm (or a hand) between the camera
     and the board. The all-zero SO-101 pose lies right across the board and
     crosses the ring twice, which reads as roughly a quarter of the ring.
@@ -500,3 +501,122 @@ def board_view_clear(
 ) -> bool:
     """True when nothing stands between the overhead camera and the board."""
     return board_ring_occlusion(image, homography, geometry) <= max_occluded
+
+
+_AMBER = (255, 176, 0)
+_RED = (235, 64, 52)
+_GREEN = (64, 210, 120)
+_WHITE_MARK = (240, 240, 240)
+_BLACK_MARK = (40, 120, 255)
+
+
+def annotate_observation(
+    frame: np.ndarray,
+    homography: PlanarHomography,
+    geometry: BoardGeometry,
+    observation: BoardObservation,
+    title: str,
+    lines: Sequence[str] = (),
+    *,
+    expected: dict[str, str] | None = None,
+    offset_threshold_mm: float = 6.0,
+    alert: str | None = None,
+    scale: int = 2,
+) -> np.ndarray:
+    """Overhead frame with the grid, detections and the verdict drawn on it.
+
+    ``frame`` is RGB. The output is RGB ``uint8``, ``scale`` times the input
+    size plus a header and footer banner. ``expected`` (square → colour,
+    the engine's position before the turn) marks squares that changed:
+    a red cross on a square that should hold a piece and is empty, a red
+    box on a piece where none belongs. A piece more than
+    ``offset_threshold_mm`` off centre gets an amber box and its offset.
+    """
+    if cv2 is None:  # pragma: no cover - OpenCV is a project dependency
+        raise RuntimeError("annotate_observation needs OpenCV")
+    if frame.ndim != 3 or frame.shape[2] != 3:
+        raise ValueError("annotate_observation expects an RGB image of shape (H, W, 3)")
+    height, width = frame.shape[:2]
+    canvas = cv2.resize(
+        np.ascontiguousarray(frame, dtype=np.uint8), (width * scale, height * scale), interpolation=cv2.INTER_CUBIC
+    )
+    canvas = np.ascontiguousarray((canvas.astype(np.float32) * 0.85).astype(np.uint8))
+
+    def px(x_mm: float, y_mm: float) -> tuple[int, int]:
+        u, v = homography.mm_to_pixel(np.array([[x_mm, y_mm]], dtype=np.float64))[0]
+        return int(round(u * scale)), int(round(v * scale))
+
+    left = geometry.origin_x_mm
+    far = geometry.origin_y_mm
+    pitch = geometry.pitch_mm
+    grid = (200, 200, 200)
+    for k in range(9):
+        cv2.line(canvas, px(left + k * pitch, far), px(left + k * pitch, far + 8 * pitch), grid, 1, cv2.LINE_AA)
+        cv2.line(canvas, px(left, far + k * pitch), px(left + 8 * pitch, far + k * pitch), grid, 1, cv2.LINE_AA)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    label_rgb = (255, 236, 190)
+    for index, name in enumerate("abcdefgh"):
+        x_mm = left + (index + 0.5) * pitch
+        for y_mm in (geometry.near_edge_y_mm + 6.0, far - 6.0):
+            u, v = px(x_mm, y_mm)
+            cv2.putText(canvas, name, (u - 5, v + 5), font, 0.42, label_rgb, 1, cv2.LINE_AA)
+    for index in range(8):
+        y_mm = geometry.near_edge_y_mm - (index + 0.5) * pitch
+        for x_mm in (left - 6.0, left + 8 * pitch + 6.0):
+            u, v = px(x_mm, y_mm)
+            cv2.putText(canvas, str(index + 1), (u - 5, v + 5), font, 0.42, label_rgb, 1, cv2.LINE_AA)
+
+    half = pitch * 0.42
+    for square, sighting in observation.squares.items():
+        cx, cy, _z = geometry.square_center_mm(square)
+        want = (expected or {}).get(square, "empty") if expected is not None else sighting.occupancy
+        corners = [px(cx - half, cy - half), px(cx + half, cy - half), px(cx + half, cy + half), px(cx - half, cy + half)]
+        poly = np.array(corners, dtype=np.int32)
+        if sighting.occupancy == "empty":
+            if expected is not None and want != "empty":
+                a, b = px(cx - half * 0.6, cy - half * 0.6), px(cx + half * 0.6, cy + half * 0.6)
+                c, d = px(cx + half * 0.6, cy - half * 0.6), px(cx - half * 0.6, cy + half * 0.6)
+                cv2.line(canvas, a, b, _RED, 3, cv2.LINE_AA)
+                cv2.line(canvas, c, d, _RED, 3, cv2.LINE_AA)
+                u, v = px(cx, cy + half)
+                cv2.putText(canvas, "missing", (u - 26, v + 14), font, 0.42, _RED, 1, cv2.LINE_AA)
+            continue
+        dx, dy = sighting.offset_mm
+        off = math.hypot(dx, dy)
+        colour = _WHITE_MARK if sighting.occupancy == "white" else _BLACK_MARK
+        thickness = 2
+        note = None
+        if expected is not None and want != sighting.occupancy:
+            colour, thickness, note = _RED, 3, "moved here" if want == "empty" else f"was {want}"
+        elif off > offset_threshold_mm:
+            colour, thickness, note = _AMBER, 3, f"{off:.1f} mm off"
+        cv2.polylines(canvas, [poly], True, colour, thickness, cv2.LINE_AA)
+        mx, my = sighting.centroid_mm
+        cv2.circle(canvas, px(mx, my), 4, colour, -1, cv2.LINE_AA)
+        if note:
+            u, v = px(cx, cy - half)
+            (tw, th), _ = cv2.getTextSize(note, font, 0.45, 1)
+            cv2.rectangle(canvas, (u - tw // 2 - 3, v - th - 8), (u + tw // 2 + 3, v - 2), (20, 20, 24), -1)
+            cv2.putText(canvas, note, (u - tw // 2, v - 6), font, 0.45, colour, 1, cv2.LINE_AA)
+
+    out_w = canvas.shape[1]
+    header_h = 46
+    body = list(lines)
+    footer_h = 14 + 22 * max(1, len(body) + (1 if alert else 0))
+    header = np.full((header_h, out_w, 3), (18, 20, 26), dtype=np.uint8)
+    cv2.putText(header, title, (14, 31), font, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
+    counts = observation.occupancy_map()
+    tally = f"white {sum(v == 'white' for v in counts.values())}  black {sum(v == 'black' for v in counts.values())}  squares {len(counts)}/64"
+    (tw, _th), _ = cv2.getTextSize(tally, font, 0.5, 1)
+    cv2.putText(header, tally, (out_w - tw - 14, 30), font, 0.5, (190, 200, 215), 1, cv2.LINE_AA)
+    footer = np.full((footer_h, out_w, 3), (18, 20, 26), dtype=np.uint8)
+    y = 26
+    if alert:
+        cv2.putText(footer, f"ALERT: {alert}", (14, y), font, 0.55, _RED, 2, cv2.LINE_AA)
+        y += 22
+    for line in body:
+        cv2.putText(footer, line[:110], (14, y), font, 0.5, (225, 230, 238), 1, cv2.LINE_AA)
+        y += 22
+    if not body and not alert:
+        cv2.putText(footer, "no change", (14, y), font, 0.5, _GREEN, 1, cv2.LINE_AA)
+    return np.ascontiguousarray(np.vstack([header, canvas, footer]))

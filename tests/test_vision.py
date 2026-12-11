@@ -127,6 +127,10 @@ def test_starting_position_colors_match_python_chess():
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "fixtures" / "mujoco_overhead_start.png"
+# The real MuJoCo frame in the fixture was captured from the v3 six-piece start
+# position; the live scene now starts from the 12-piece showcase (scene start_fen),
+# so the fixture's own position is pinned here.
+FIXTURE_FEN = "4k2r/4p3/8/8/8/8/4P3/4K2R w - - 0 1"
 
 
 def _real_frame_rgb():
@@ -141,10 +145,12 @@ def _scene():
 
 
 def _expected_from_scene(scene):
-    expected = {}
-    for square, info in scene["piece_twin_ids"].items():
-        expected[square] = "white" if info["piece"].startswith("white") else "black"
-    return expected
+    """Occupancy of the fixture frame (its pinned FEN, not the live scene's)."""
+    board = chess.Board(FIXTURE_FEN)
+    return {
+        chess.square_name(square): "white" if piece.color else "black"
+        for square, piece in board.piece_map().items()
+    }
 
 
 def test_scene_pieces_match_start_fen():
@@ -177,7 +183,7 @@ def test_real_mujoco_frame_offsets_stay_under_the_displacement_threshold():
     for square in _expected_from_scene(scene):
         dx, dy = observation.offset_mm(square)
         assert (dx * dx + dy * dy) ** 0.5 < 5.0, square
-    verdict = classify(chess.Board(scene["start_fen"]), observation)
+    verdict = classify(chess.Board(FIXTURE_FEN), observation)
     assert verdict.kind == "no_change"
 
 
@@ -241,3 +247,26 @@ def test_arm_lying_across_the_board_is_flagged_as_a_blocked_view():
     frame[row - 22 : row + 22, :] = (235, 235, 235)
     assert board_ring_occlusion(frame, homography, geometry) > 0.15
     assert not board_view_clear(frame, homography, geometry)
+
+
+def test_annotate_observation_returns_an_rgb_overlay():
+    from chess_arm.board import BoardGeometry
+    from chess_arm.robot import MockRobotBackend
+    from chess_arm.sabotage import color_map
+    from chess_arm.vision import annotate_observation
+
+    geometry = BoardGeometry()
+    robot = MockRobotBackend(geometry, "4k3/8/8/8/8/8/4P3/4K3 w - - 0 1", image_size=(320, 240))
+    expected = color_map(chess.Board("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1"))
+    robot.nudge("e8", 0.0, -9.0)
+    robot.steal("e2")
+    frame = robot.capture_frame()
+    observation = detect_board(frame, robot.camera.homography, geometry)
+    image = annotate_observation(
+        frame, robot.camera.homography, geometry, observation, "turn 1", ["verdict: stolen_piece"],
+        expected=expected, alert="Stolen piece",
+    )
+    assert image.dtype == np.uint8 and image.ndim == 3 and image.shape[2] == 3
+    assert image.shape[1] == frame.shape[1] * 2
+    assert image.shape[0] > frame.shape[0] * 2
+    assert image.std() > 10

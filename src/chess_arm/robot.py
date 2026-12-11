@@ -41,7 +41,9 @@ import atexit
 import math
 import os
 import signal
+import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol, runtime_checkable
 
@@ -56,7 +58,7 @@ from chess_arm.kinematics import (
     limits_from_calibration_dict,
     so101_simulation_limits,
 )
-from chess_arm.planner import MAX_STEP_DEG, Spare, Trajectory, glide_path
+from chess_arm.planner import CARRY_EVENT, MAX_STEP_DEG, Spare, Trajectory, glide_path
 from chess_arm.vision import Sprite, SyntheticOverheadCamera
 
 GRASP_RADIUS_MM = 12.0
@@ -161,6 +163,13 @@ class MockRobotBackend:
         x_mm, y_mm, _z = self.geometry.square_center_mm(square)
         piece.x_mm = x_mm + dx_mm
         piece.y_mm = y_mm + dy_mm
+
+    def add(self, square: str, color: str, kind: str = "p") -> None:
+        """Sneak an extra piece onto an empty ``square``."""
+        if self.piece_on(square) is not None:
+            raise ValueError(f"{square} is not empty")
+        x_mm, y_mm, _z = self.geometry.square_center_mm(square)
+        self.pieces.append(SimPiece(color=color, kind=kind, x_mm=x_mm, y_mm=y_mm, square=square, location="board"))
 
     def steal(self, square: str) -> None:
         """Remove the piece on ``square`` from the table without a capture."""
@@ -583,7 +592,10 @@ class CyberwaveRobotBackend:
                 if pose.hold_s > 0 and self.step_s > 0:
                     time.sleep(pose.hold_s)
                 if pose.event is not None:
-                    self._require_encoders(commanded)
+                    # Carry waypoints are mid-flight visuals: no encoder poll,
+                    # which would stall the 20 Hz stream while the arm moves.
+                    if pose.event != CARRY_EVENT:
+                        self._require_encoders(commanded)
                     if assist is not None:
                         assist.on_event(pose.event, pose.x_mm, pose.y_mm)
             if last is not None:
@@ -941,6 +953,15 @@ class SimGraspAssist:
       overhead view, so the closed jaws cannot drag it, squeeze it out or
       tip it as the arm lifts, and nothing is left behind on the source
       square.
+    * ``carry`` (three sparse waypoints per transfer: above the source
+      square right after the lift, the middle of the transit, and the
+      hover above the destination): the held piece is stood upright just
+      under the closed jaws, at :meth:`carry_z` (its top
+      ``carry_top_m`` above the playing surface, below the fingertips), so
+      on video it visibly lifts, travels with the arm and comes down.
+      These teleports go out on a background worker (latest-wins, never
+      queued behind each other) so the 20 Hz joint stream never waits on
+      REST. No ``edit_position`` is written in flight.
     * ``release`` (jaws open): nothing is teleported; the arm is still
       around the square.
     * ``clear`` (arm back at transit height): the piece is stood upright on
@@ -975,8 +996,22 @@ class SimGraspAssist:
         felt_z_m: float | None = None,
         felt_rects_mm: tuple[tuple[float, float, float, float], ...] = (),
         hold_bay_mm: tuple[float, float] = (350.0, 150.0),
+        piece_heights_m: dict[str, float] | None = None,
+        carry_top_m: float = 0.060,
+        carry_min_lift_m: float = 0.015,
+        async_carry: bool = True,
     ) -> None:
         self.client = client
+        self.piece_heights_m = {str(k): float(v) for k, v in (piece_heights_m or {}).items()}
+        self.carry_top_m = carry_top_m
+        self.carry_min_lift_m = carry_min_lift_m
+        self.carry_log: list[tuple[str, float, float, float]] = []
+        self._carry_lock = threading.Lock()
+        self._carry_latest: tuple[str, float, float, float] | None = None
+        self._carry_future: Future | None = None
+        self._executor: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="carry") if async_carry else None
+        )
         self.positions = {str(k): (float(v[0]), float(v[1])) for k, v in positions_mm.items()}
         self.on_board = on_board
         self.board_z_m = board_z_m
@@ -999,6 +1034,50 @@ class SimGraspAssist:
                 if x0 <= x_mm <= x1 and y0 <= y_mm <= y1:
                     return self.felt_z_m
         return self.table_z_m
+
+    def carry_z(self, twin_id: str) -> float:
+        """Base height (m) for a carried piece: its top ``carry_top_m`` above the board.
+
+        The tool point is 75 mm above the board in transit and the
+        fingertips reach a little below it, so the piece is held just
+        under the closed jaws instead of inside them. Short pieces ride
+        higher; every piece is lifted at least ``carry_min_lift_m``.
+        """
+        height = self.piece_heights_m.get(str(twin_id), 0.034)
+        lift = max(self.carry_min_lift_m, self.carry_top_m - height)
+        return self.board_z_m + lift
+
+    def _carry_worker(self) -> None:
+        with self._carry_lock:
+            latest, self._carry_latest = self._carry_latest, None
+        if latest is None:
+            return
+        twin_id, x_mm, y_mm, z_m = latest
+        try:
+            self._teleport(twin_id, x_mm, y_mm, z_m)
+        except Exception as exc:  # a dropped visual must not abort the move
+            self.log.append(f"carry teleport failed: {exc}")
+
+    def _carry(self, twin_id: str, x_mm: float, y_mm: float) -> None:
+        z_m = self.carry_z(twin_id)
+        self.carry_log.append((twin_id, float(x_mm), float(y_mm), z_m))
+        with self._carry_lock:
+            self._carry_latest = (twin_id, float(x_mm), float(y_mm), z_m)
+        if self._executor is None:
+            self._carry_worker()
+            return
+        self._carry_future = self._executor.submit(self._carry_worker)
+
+    def flush_carry(self, timeout_s: float = 5.0) -> None:
+        """Wait for in-flight carry teleports so a final placement lands last."""
+        future = self._carry_future
+        if future is not None:
+            try:
+                future.result(timeout=timeout_s)
+            except Exception:
+                pass
+        with self._carry_lock:
+            self._carry_latest = None
 
     def _teleport(self, twin_id: str, x_mm: float, y_mm: float, z_m: float) -> None:
         """Stand ``twin_id`` upright at the point, in the running simulation only."""
@@ -1053,11 +1132,14 @@ class SimGraspAssist:
             if self.held is not None:
                 bx, by = self.hold_bay_mm
                 self._teleport(self.held, bx, by, self.surface_z(bx, by))
+        elif event == CARRY_EVENT and self.held is not None:
+            self._carry(self.held, x_mm, y_mm)
         elif event == "release" and self.held is not None:
             self._pending = (self.held, float(x_mm), float(y_mm))
             self.held = None
             self.log.append(f"release {self._pending[0]} at ({x_mm:.1f}, {y_mm:.1f})")
         elif event == "clear" and self._pending is not None:
+            self.flush_carry()
             twin_id, px, py = self._pending
             self._pending = None
             self._teleport(twin_id, px, py, self.surface_z(px, py))
@@ -1071,6 +1153,7 @@ class SimGraspAssist:
 
     def recover(self) -> None:
         """A trajectory failed part-way: give a carried piece back to its tracked square."""
+        self.flush_carry()
         carried = self.held or (self._pending[0] if self._pending else None)
         self.held = None
         self._pending = None
@@ -1092,6 +1175,7 @@ class SimGraspAssist:
         still carried (a trajectory that ended before ``clear``) goes back
         to its tracked square.
         """
+        self.flush_carry()
         moved = {twin_id for twin_id, _x, _y in self._recent}
         self._recent.clear()
         if self.held is not None or self._pending is not None:

@@ -572,3 +572,61 @@ def test_require_encoders_waits_for_soft_servo_to_settle(monkeypatch) -> None:
 
     backend._require_encoders({"1": 0.0, "2": 0.0, "3": 0.0, "4": 0.0, "5": 0.0, "6": 0.0})
     assert len(sleeps) == 1
+
+
+def test_grasp_assist_carries_the_piece_under_the_jaws_without_edit_position():
+    from chess_arm.robot import SimGraspAssist
+
+    calls = []
+
+    class _Api:
+        def src_app_api_twins_teleport_twin_in_simulation(self, twin_id, body):
+            calls.append(("teleport", twin_id, body["position"]["x"], body["position"]["y"], body["position"]["z"], body["rotation"]))
+
+    class _Twins:
+        api = _Api()
+
+    class _Twin:
+        def __init__(self, twin_id):
+            self.twin_id = twin_id
+
+        def edit_position(self, **kw):
+            calls.append(("edit", self.twin_id, kw))
+
+    class _Client:
+        twins = _Twins()
+
+        def twin(self, twin_id):
+            return _Twin(twin_id)
+
+    assist = SimGraspAssist(
+        _Client(),
+        {"pawn": (10.0, -150.0), "king": (60.0, -300.0)},
+        on_board=lambda x, y: True,
+        board_z_m=0.0043,
+        table_z_m=0.0018,
+        settle_s=0.0,
+        piece_heights_m={"pawn": 0.0283, "king": 0.042},
+        async_carry=True,
+    )
+    assist.on_event("grasp", 10.0, -150.0)
+    assert assist.held == "pawn"
+    for x, y in ((10.0, -150.0), (10.0, -175.0), (10.0, -200.0)):
+        assist.on_event("carry", x, y)
+    assist.flush_carry()
+    assert [(c[1], c[2]) for c in assist.carry_log] == [(10.0, -150.0), (10.0, -175.0), (10.0, -200.0)]
+    carry_z = assist.carry_z("pawn")
+    assert abs(carry_z - (0.0043 + 0.060 - 0.0283)) < 1e-9
+    assert 0.025 < carry_z - 0.0043 < 0.055  # visibly lifted, top below the fingertips
+    assert assist.carry_z("king") - 0.0043 >= 0.015
+    flights = [c for c in calls if c[0] == "teleport" and abs(c[4] - carry_z) < 1e-9]
+    assert flights and all(c[5] == {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0} for c in flights)
+    assert not any(c[0] == "edit" for c in calls)
+    assist.on_event("release", 10.0, -200.0)
+    assist.on_event("clear", 10.0, -200.0)
+    last = calls[-1]
+    assert last[0] == "teleport" and abs(last[4] - 0.0043) < 1e-9 and abs(last[3] + 0.2) < 1e-9
+    assert not any(c[0] == "edit" for c in calls)
+    assist.settle_recent()
+    assert any(c[0] == "edit" and c[1] == "pawn" for c in calls)
+    assert not any(c[0] == "edit" and c[1] == "king" for c in calls)

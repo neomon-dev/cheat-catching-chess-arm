@@ -161,7 +161,9 @@ def test_default_ramp_is_paced_eased_and_holds_at_the_keyframes():
     grasp = next(pose for pose in poses if pose.event == "grasp")
     release = next(pose for pose in poses if pose.event == "release")
     assert grasp.hold_s == HOLD_JAWS_S and release.hold_s == HOLD_JAWS_S
-    assert [pose.event for pose in poses if pose.event] == ["grasp", "release", "clear"]
+    assert [pose.event for pose in poses if pose.event] == [
+        "grasp", "carry", "carry", "carry", "release", "clear"
+    ]
     assert poses[-1].event == "clear" and poses[-1].label.endswith("retreat")
 
 
@@ -170,3 +172,28 @@ def test_fixed_ramp_steps_are_still_available():
     planner = Planner(geometry, ramp_steps=2)
     trajectory = planner.plan_pick_place(geometry.grasp_mm("e2"), geometry.grasp_mm("e4"), "e2e4")
     assert len(trajectory.poses) == 1 + 2 * (len(trajectory.keyframes) - 1)
+
+
+def test_each_transfer_has_three_sparse_carry_waypoints_along_the_transit():
+    from chess_arm.planner import CARRY_EVENT
+
+    geometry = BoardGeometry()
+    planner = Planner(geometry)
+    src, dst = geometry.grasp_mm("e2"), geometry.grasp_mm("e4")
+    trajectory = planner.plan_pick_place(src, dst, "e2e4")
+    poses = trajectory.poses
+    carries = [i for i, pose in enumerate(poses) if pose.event == CARRY_EVENT]
+    assert len(carries) == 3
+    grasp = next(i for i, pose in enumerate(poses) if pose.event == "grasp")
+    release = next(i for i, pose in enumerate(poses) if pose.event == "release")
+    assert grasp < carries[0] < carries[1] < carries[2] < release
+    lift, middle, hover = (poses[i] for i in carries)
+    # Lifted straight above the source, hovering above the destination, at transit height.
+    assert (lift.x_mm, lift.y_mm) == (src[0], src[1]) and lift.z_mm == geometry.transit_z_mm
+    assert (hover.x_mm, hover.y_mm) == (dst[0], dst[1]) and hover.z_mm == geometry.transit_z_mm
+    # The middle waypoint is a ramp sample strictly between the two, with no dwell.
+    assert min(src[1], dst[1]) < middle.y_mm < max(src[1], dst[1])
+    assert middle.hold_s == 0.0 and middle.z_mm == geometry.transit_z_mm
+    # A two-transfer sequence (capture) carries twice.
+    seq = planner.plan_sequence([(dst, src, "a"), (src, dst, "b")])
+    assert sum(pose.event == CARRY_EVENT for pose in seq.poses) == 6

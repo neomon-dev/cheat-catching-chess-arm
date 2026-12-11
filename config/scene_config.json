@@ -114,7 +114,7 @@
    -0.2031
   ],
   "axes": "arm forward = world -y (ranks increase toward -y, rank 1 nearest arm); files a->h increase toward +x",
-  "board_slab": "fixed custom GLB twins: walnut frame + tray rims + clock case (board_frame), maple light squares (board_light), walnut dark squares (board_dark), brass trim (board_trim); squares top z=0.004 m, 220x220 mm incl. frame, 25 mm squares, a1 dark; centred on board_center_m",
+  "board_slab": "fixed custom GLB twins: walnut frame (raised bevel 101.6-116.0 mm from centre, base to 117.2 mm) + tray rims + clock case (board_frame), maple light squares (board_light), walnut dark squares (board_dark), brass trim (board_trim), ivory 9.5 mm Liberation Sans Bold a-h / 1-8 coordinates on the rim (board_coords, collision-free); squares top z=0.004 m, 234.4x234.4 mm incl. frame, 25 mm squares, a1 dark; centred on board_center_m",
   "top_surface_z_m": 0.004,
   "piece_base_z_m": 0.0043
  },
@@ -422,7 +422,7 @@
    "twin_id": "1873dbdd-62bb-4f05-8df3-f7333c3e6acf",
    "color": "white",
    "kind": "p",
-   "x_mm": -101.2,
+   "x_mm": -112.2,
    "y_mm": -119.1
   }
  },
@@ -434,14 +434,14 @@
   "piece_rest_on_felt_z_m": 0.0024,
   "felt_rects_mm": [
    [
-    131.8,
-    180.0,
+    142.8,
+    191.0,
     -273.0,
     -105.0
    ],
    [
-    -139.0,
-    -90.5,
+    -150.0,
+    -101.5,
     -273.0,
     -105.0
    ]
@@ -450,7 +450,8 @@
    350.0,
    150.0
   ],
-  "felt_note": "capture graveyard (+x) and spare tray (-x) felt panels sit 0.6 mm above the table top (props_felt), so pieces resting there need z=0.0024, not 0.0018; hold_bay_mm is the on-table parking spot (outside the overhead view) where the grasp assist keeps a gripped piece while the arm carries it"
+  "felt_note": "capture graveyard (+x) and spare tray (-x) felt panels (shifted 11 mm outward in v4 for the wider walnut rim) sit 0.6 mm above the table top (props_felt), so pieces resting there need z=0.0024; hold_bay_mm is the on-table parking spot where the grasp assist keeps a gripped piece between the grasp and the first carry waypoint",
+  "spare_note": "v4: trays shifted 11 mm outward for the wider rim"
  },
  "prop_twin_ids": {
   "board_trim": "1fdae4bf-4c2e-4384-9dab-0b8691b5277b",
@@ -462,5 +463,7 @@
   "props_jacket_a": "2cef587b-368b-4397-8a8d-6d5cde2c268a",
   "props_jacket_b": "a520c5dc-8c41-413e-9415-92264aaac991",
   "spare_white_pawn": "1873dbdd-62bb-4f05-8df3-f7333c3e6acf"
- }
+ },
+ "players_note": "v4 seating: White player (navy, props_jacket_a) behind rank 1 at (-0.200, 0.140) facing -y with the SO-101 on their left; Black player (terracotta, props_jacket_b) behind rank 8 at (0.0208, -0.485) facing +y; chess clock at (-0.130, -0.372)",
+ "board_coords_twin_id": "a4c23942-3315-4189-8124-62add5c94ae1"
 }

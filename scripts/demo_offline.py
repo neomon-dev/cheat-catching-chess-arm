@@ -13,13 +13,25 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+import json
+
 import chess
 
 from chess_arm.controller import DEFAULT_FEN, build_offline_cell, reach_summary
 
+SCENE = Path(__file__).resolve().parents[1] / "config" / "scene_config.json"
+
+
+def showcase_fen() -> str:
+    """The live scene's start position (the 12-piece showcase), else the default."""
+    try:
+        return json.loads(SCENE.read_text(encoding="utf-8")).get("start_fen") or DEFAULT_FEN
+    except (OSError, ValueError):
+        return DEFAULT_FEN
+
 
 def main() -> int:
-    cell = build_offline_cell(DEFAULT_FEN, depth=8)
+    cell = build_offline_cell(showcase_fen(), depth=8)
     engine_line = cell.engine.backend
     if cell.engine.stockfish_path:
         engine_line += f" ({cell.engine.stockfish_path})"
