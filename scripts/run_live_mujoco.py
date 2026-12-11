@@ -248,6 +248,7 @@ def main() -> int:
         camera_twin_id=scene["camera_twin_id"],
         environment_id=scene["environment_id"],
         runtime_mode="simulation",
+        encoder_tolerance_deg=15.0,
     )
     try:
         print(f"connecting twin {scene['arm_twin_id']} in {scene['environment_id']}")

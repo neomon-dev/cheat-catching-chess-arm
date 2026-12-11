@@ -548,3 +548,27 @@ def test_move_glides_from_the_last_commanded_pose_in_small_steps(monkeypatch):
     values = [call["batch"][backend.name_map["1"]] for call in joints.calls]
     assert values[-1] == pytest.approx(30.0) and len(values) > 10
     assert all(0 <= b - a <= 3.5 + 1e-6 for a, b in zip([0.0] + values, values))
+
+
+def test_require_encoders_waits_for_soft_servo_to_settle(monkeypatch) -> None:
+    robot = object()
+    backend = CyberwaveRobotBackend(
+        twin_id="arm-twin",
+        step_s=0.05,
+        encoder_tolerance_deg=5.0,
+        encoder_settle_s=1.0,
+    )
+    backend._robot = robot
+
+    readings = iter(
+        [
+            {"1": 0.0, "2": 9.0, "3": 0.0, "4": -8.0, "5": 0.0, "6": 0.0},
+            {"1": 0.0, "2": 1.2, "3": 0.0, "4": -0.8, "5": 0.0, "6": 0.0},
+        ]
+    )
+    monkeypatch.setattr(backend, "joint_degrees", lambda: next(readings))
+    sleeps: list[float] = []
+    monkeypatch.setattr("chess_arm.robot.time.sleep", sleeps.append)
+
+    backend._require_encoders({"1": 0.0, "2": 0.0, "3": 0.0, "4": 0.0, "5": 0.0, "6": 0.0})
+    assert len(sleeps) == 1

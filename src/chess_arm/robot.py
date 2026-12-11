@@ -400,6 +400,7 @@ class CyberwaveRobotBackend:
         robot: Any = None,
         limits: JointLimits | None = None,
         encoder_tolerance_deg: float = 5.0,
+        encoder_settle_s: float = 2.0,
         step_s: float = 0.05,
         max_step_deg: float = MAX_STEP_DEG,
     ) -> None:
@@ -411,6 +412,7 @@ class CyberwaveRobotBackend:
         self.environment_id = environment_id
         self.runtime_mode = runtime_mode
         self.encoder_tolerance_deg = encoder_tolerance_deg
+        self.encoder_settle_s = encoder_settle_s
         # Real-time playback: one joint message every ``step_s`` seconds (20 Hz)
         # and no joint moves more than ``max_step_deg`` per message when the
         # backend glides between poses. ``step_s=0`` sends as fast as it can
@@ -818,6 +820,11 @@ class CyberwaveRobotBackend:
 
     def _require_encoders(self, expected_deg: dict[str, float]) -> None:
         drift = self.verify_encoders(expected_deg)
+        if drift and self.step_s > 0 and self.encoder_settle_s > 0:
+            deadline = time.monotonic() + self.encoder_settle_s
+            while drift and time.monotonic() < deadline:
+                time.sleep(0.1)
+                drift = self.verify_encoders(expected_deg)
         if drift:
             detail = ", ".join(f"{name}={error:+.2f}°" for name, error in sorted(drift.items()))
             raise RuntimeError(f"encoder drift after command: {detail}")
