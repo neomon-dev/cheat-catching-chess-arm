@@ -60,32 +60,8 @@
    "twin_id": "57a9e91d-0089-41bc-b36b-c4d846900c2c",
    "piece": "black_rook"
   },
-  "f7": {
+  "e7": {
    "twin_id": "c2399a30-d4c4-4e8d-bf6b-24ca8cc46c45",
-   "piece": "black_pawn"
-  },
-  "a1": {
-   "twin_id": "c48aa436-878c-4bbe-bd26-9ef667c5414e",
-   "piece": "white_rook"
-  },
-  "a2": {
-   "twin_id": "644e44d6-250d-4015-b76f-dd329c5baf68",
-   "piece": "white_pawn"
-  },
-  "h2": {
-   "twin_id": "b9d21ea2-c136-456a-9538-abe41f8af64e",
-   "piece": "white_pawn"
-  },
-  "a8": {
-   "twin_id": "f0a6b9fe-7145-4dd3-9441-3dd92e0d8039",
-   "piece": "black_rook"
-  },
-  "b7": {
-   "twin_id": "8f364408-aac5-4576-92f3-e218e32b869d",
-   "piece": "black_pawn"
-  },
-  "h7": {
-   "twin_id": "61ef1c30-db3b-4160-b353-0ebc8c52f2b9",
    "piece": "black_pawn"
   }
  },
@@ -114,10 +90,9 @@
    ]
   },
   "spawn_z_m": 0.0043,
-  "origin": "base centre",
-  "showcase_note": "12-piece rook-and-pawn middlegame: White Ke1 Ra1 Rh1 Pa2 Pe2 Ph2, Black Ke8 Ra8 Rh8 Pb7 Pf7 Ph7 (King/Rook/Pawn assets)"
+  "origin": "base centre"
  },
- "start_fen": "r3k2r/1p3p1p/8/8/8/8/P3P2P/R3K2R w - - 0 1",
+ "start_fen": "4k2r/4p3/8/8/8/8/4P3/4K2R w - - 0 1",
  "board": {
   "square_pitch_mm": 25,
   "board_size_mm": 200,
@@ -475,7 +450,8 @@
    350.0,
    150.0
   ],
-  "felt_note": "capture graveyard (+x) and spare tray (-x) felt panels (shifted 11 mm outward in v4 for the wider walnut rim) sit 0.6 mm above the table top (props_felt), so pieces resting there need z=0.0024; hold_bay_mm is the on-table parking spot where the grasp assist keeps a gripped piece between the grasp and the first carry waypoint"
+  "felt_note": "capture graveyard (+x) and spare tray (-x) felt panels (shifted 11 mm outward in v4 for the wider walnut rim) sit 0.6 mm above the table top (props_felt), so pieces resting there need z=0.0024; hold_bay_mm is the on-table parking spot where the grasp assist keeps a gripped piece between the grasp and the first carry waypoint",
+  "spare_note": "v4: trays shifted 11 mm outward for the wider rim"
  },
  "prop_twin_ids": {
   "board_trim": "1fdae4bf-4c2e-4384-9dab-0b8691b5277b",
