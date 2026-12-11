@@ -206,3 +206,38 @@ def test_the_old_catalog_homography_does_not_fit_the_real_frame():
     corners = np.asarray(geometry.corners_mm(), dtype=np.float64)
     gap = np.abs(guess.mm_to_pixel(corners) - measured.mm_to_pixel(corners)).max()
     assert 3.0 < gap < 20.0  # the right orientation, but not good enough to classify squares
+
+
+def test_real_mujoco_start_frame_is_clear_and_tolerates_exposure_changes():
+    from chess_arm.vision import board_ring_occlusion, board_view_clear
+
+    scene = _scene()
+    geometry = geometry_from_scene(scene)
+    homography = scene_homography(scene, geometry)
+    frame = _real_frame_rgb()
+    assert board_view_clear(frame, homography, geometry)
+    assert board_ring_occlusion(frame, homography, geometry) < 0.06
+    expected = _expected_from_scene(scene)
+    for gain in (0.85, 0.9, 1.1, 1.2, 1.3):
+        varied = np.clip(frame.astype(np.float32) * gain, 0, 255).astype(np.uint8)
+        seen = detect_board(varied, homography, geometry).occupancy_map()
+        assert {s: c for s, c in seen.items() if c != "empty"} == expected, gain
+
+
+def test_arm_lying_across_the_board_is_flagged_as_a_blocked_view():
+    """The all-zero SO-101 pose crosses the board; paint that band and expect a blocked view."""
+    from chess_arm.vision import board_ring_occlusion, board_view_clear
+
+    scene = _scene()
+    geometry = geometry_from_scene(scene)
+    homography = scene_homography(scene, geometry)
+    frame = _real_frame_rgb().copy()
+    height, width = frame.shape[:2]
+    # Horizontal band through the middle rows of the board, like the zero-pose arm.
+    centre = homography.mm_to_pixel(
+        np.array([[geometry.origin_x_mm + geometry.width_mm / 2, geometry.near_edge_y_mm - geometry.height_mm / 2]])
+    )[0]
+    row = int(round(centre[1]))
+    frame[row - 22 : row + 22, :] = (235, 235, 235)
+    assert board_ring_occlusion(frame, homography, geometry) > 0.15
+    assert not board_view_clear(frame, homography, geometry)

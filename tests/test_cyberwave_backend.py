@@ -361,3 +361,68 @@ def test_live_runner_stops_before_connecting_when_the_key_is_missing():
     )
     assert completed.returncode == 1
     assert "CYBERWAVE_API_KEY" in completed.stderr
+
+
+class _FakeTwin:
+    def __init__(self, log, twin_id):
+        self.log, self.twin_id = log, twin_id
+
+    def edit_position(self, x, y, z):
+        self.log.append(("edit", self.twin_id, round(x, 4), round(y, 4), round(z, 4)))
+
+
+class _FakeTeleportApi:
+    def __init__(self, log):
+        self.log = log
+
+    def src_app_api_twins_teleport_twin_in_simulation(self, twin_id, body):
+        p = body["position"]
+        self.log.append(("teleport", twin_id, round(p["x"], 4), round(p["y"], 4), round(p["z"], 4)))
+
+
+class _FakeClient:
+    def __init__(self):
+        self.log = []
+        self.twins = types.SimpleNamespace(api=_FakeTeleportApi(self.log))
+
+    def twin(self, twin_id):
+        return _FakeTwin(self.log, twin_id)
+
+
+def _assist(client):
+    from chess_arm.robot import SimGraspAssist
+
+    return SimGraspAssist(
+        client,
+        {"pawn": (33.3, -140.6), "spare": (-101.2, -119.1)},
+        on_board=lambda x, y: -79.2 <= x <= 120.8 and -303.1 <= y <= -103.1,
+        board_z_m=0.0043,
+        table_z_m=0.0018,
+        settle_s=0.0,
+    )
+
+
+def test_grasp_assist_carries_the_nearest_piece_to_the_release_point():
+    client = _FakeClient()
+    assist = _assist(client)
+    assist.on_event("grasp", 34.0, -141.0)
+    assert assist.held == "pawn"
+    assist.on_event("release", 33.3, -190.6)
+    assert assist.held is None
+    teleports = [entry for entry in client.log if entry[0] == "teleport"]
+    assert teleports == [("teleport", "pawn", 0.0333, -0.1906, 0.0043)]
+    assert assist.positions["pawn"] == (33.3, -190.6)
+
+
+def test_grasp_assist_uses_table_height_off_the_board_and_ignores_empty_grasps():
+    client = _FakeClient()
+    assist = _assist(client)
+    assist.on_event("grasp", 300.0, 0.0)
+    assert assist.held is None
+    assist.on_event("release", 0.0, 0.0)
+    assert client.log == []
+    assist.on_event("grasp", -101.0, -119.0)
+    assist.on_event("release", 33.3, -190.6)
+    assert any(e[0] == "teleport" and e[1] == "spare" and np.allclose(e[2:], (0.0333, -0.1906, 0.0043)) for e in client.log)
+    assist.move("pawn", 142.8, -119.1)
+    assert ("teleport", "pawn", 0.1428, -0.1191, 0.0018) in client.log

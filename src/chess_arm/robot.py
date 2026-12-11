@@ -41,7 +41,7 @@ import os
 import signal
 import time
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
 
 import chess
 import numpy as np
@@ -417,6 +417,12 @@ class CyberwaveRobotBackend:
         self.park_before_capture = True
         self.frame_attempts = 8
         self.frame_retry_delay_s = 0.5
+        # Optional ``view_check(rgb) -> bool``: True when the board is unobstructed.
+        self.view_check: Callable[[np.ndarray], bool] | None = None
+        self.clear_view_timeout_s = 20.0
+        self.sim_start_attempts = 3
+        # Optional :class:`SimGraspAssist` that carries a grasped piece twin in MuJoCo.
+        self.grasp_assist: "SimGraspAssist | None" = None
         self._owns_client = client is None
         self._stopped = False
         self._previous_sigint: Any = None
@@ -458,6 +464,7 @@ class CyberwaveRobotBackend:
         if env_id:
             self.environment_id = env_id
             if self.runtime_mode in ("simulation", "sim", "mujoco"):
+                self._park_rest_pose()
                 self._ensure_simulation_active(env_id)
             try:
                 self._client.affect(self.runtime_mode, environment_id=env_id)
@@ -512,6 +519,8 @@ class CyberwaveRobotBackend:
             last = commanded
             if pose.event is not None:
                 self._require_encoders(commanded)
+                if self.grasp_assist is not None:
+                    self.grasp_assist.on_event(pose.event, pose.x_mm, pose.y_mm)
         if last is not None:
             self._require_encoders(last)
 
@@ -530,6 +539,20 @@ class CyberwaveRobotBackend:
             raise RuntimeError("CyberwaveRobotBackend.connect() has not been called")
         if self.park_before_capture:
             self.park()
+        deadline = time.monotonic() + max(0.0, self.clear_view_timeout_s)
+        while True:
+            frame = self._grab_rgb(source)
+            if self.view_check is None or self.view_check(frame):
+                return frame
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "the overhead view of the board is still blocked "
+                    f"{self.clear_view_timeout_s:.0f}s after parking; the arm (or a hand) "
+                    "is between the camera and the board"
+                )
+            time.sleep(1.0)
+
+    def _grab_rgb(self, source: Any) -> np.ndarray:
         twins_api = getattr(self._client, "twins", None) if self._client is not None else None
         cam_id = self.camera_twin_id or getattr(source, "uuid", None) or getattr(source, "id", None)
         if (
@@ -562,6 +585,28 @@ class CyberwaveRobotBackend:
         self._restore_sigint()
         self._stop_simulation()
 
+    def _park_rest_pose(self) -> None:
+        """Store the parked pose as the twin's joint state before MuJoCo starts.
+
+        MuJoCo spawns the arm from the twin's stored joint state. The all-zero
+        pose lies straight across the board under the overhead camera, so a
+        frame grabbed before the first MQTT command lands sees the arm, not
+        the pieces. Parking the stored state means the sim starts clear.
+        Best effort over REST; a failure here is not fatal.
+        """
+        twins_api = getattr(self._client, "twins", None)
+        twin_id = self.twin_id or getattr(self._robot, "uuid", None)
+        if twins_api is None or not twin_id or not hasattr(twins_api, "update_joint_state"):
+            return
+        for canonical, degrees in PARKED_POSE_DEG.items():
+            sdk_name = self.name_map.get(canonical, "_" + canonical)
+            if not str(sdk_name).startswith("_"):
+                sdk_name = "_" + canonical
+            try:
+                twins_api.update_joint_state(str(twin_id), sdk_name, math.radians(float(degrees)))
+            except Exception:
+                return
+
     def _ensure_simulation_active(self, env_id: str) -> None:
         environments = getattr(self._client, "environments", None)
         simulations = getattr(environments, "simulations", None)
@@ -574,13 +619,44 @@ class CyberwaveRobotBackend:
             except Exception:
                 active = None
         if active is None:
-            sim = simulations.start(env_id, backend="mujoco", duration=600)
-            if hasattr(sim, "wait_until_active"):
-                try:
-                    sim.wait_until_active(timeout=240)
-                except TypeError:
-                    sim.wait_until_active()
+            for attempt in range(1, self.sim_start_attempts + 1):
+                sim = simulations.start(env_id, backend="mujoco", duration=600)
+                if hasattr(sim, "wait_until_active"):
+                    try:
+                        sim.wait_until_active(timeout=240)
+                    except TypeError:
+                        sim.wait_until_active()
+                    except Exception:
+                        pass
+                if self._wait_until_ready(simulations, env_id):
+                    break
+                # MuJoCo occasionally fails during startup on the server side
+                # (for example "Too many open files"); start a fresh run.
+                print(f"MuJoCo failed to start (attempt {attempt}); retrying")
+                time.sleep(3.0)
+            else:
+                raise RuntimeError(f"MuJoCo did not start after {self.sim_start_attempts} attempts")
             time.sleep(3.0)
+
+    def _wait_until_ready(self, simulations: Any, env_id: str, timeout_s: float = 240.0) -> bool:
+        """Poll the newest run until ``simulation_ready`` (True) or a failed status (False)."""
+        if not hasattr(simulations, "list"):
+            return True
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            try:
+                runs = simulations.list(env_id)
+            except Exception:
+                return True
+            raw = getattr(runs[0], "raw", None) if runs else None
+            if not isinstance(raw, dict):
+                return True
+            if raw.get("simulation_ready"):
+                return True
+            if raw.get("status") in ("failed", "stopped", "error"):
+                return False
+            time.sleep(3.0)
+        return False
 
     def _stop_simulation(self) -> None:
         if self._client is None or self.runtime_mode not in ("simulation", "sim", "mujoco"):
@@ -769,3 +845,80 @@ def _grab_sim_frame_with_retry(
         if attempt + 1 < attempts and delay_s > 0:
             time.sleep(delay_s)
     raise RuntimeError(f"no sim frame available after {attempts} attempts") from last
+
+
+class SimGraspAssist:
+    """Carry the grasped chess piece twin in MuJoCo.
+
+    The SO-101 jaws and a 22 g piece are not a reliable physical grasp in
+    MuJoCo, so in simulation the piece nearest a ``grasp`` event is
+    attached to the gripper and set down, where the ``release`` event
+    happens, with the simulation teleport API
+    (``twins.api.src_app_api_twins_teleport_twin_in_simulation``).
+    ``edit_position`` only rewrites the stored placement, which a running
+    MuJoCo does not pick up; it is still written so the next run starts from
+    the same layout. Human sabotage in the demo goes through
+    :meth:`move` so the assist always knows where every piece twin is.
+    Coordinates are world millimetres; ``z`` arguments are metres.
+    """
+
+    def __init__(
+        self,
+        client: Any,
+        positions_mm: dict[str, tuple[float, float]],
+        *,
+        on_board: Callable[[float, float], bool],
+        board_z_m: float,
+        table_z_m: float,
+        capture_radius_mm: float = 14.0,
+        settle_s: float = 1.5,
+    ) -> None:
+        self.client = client
+        self.positions = {str(k): (float(v[0]), float(v[1])) for k, v in positions_mm.items()}
+        self.on_board = on_board
+        self.board_z_m = board_z_m
+        self.table_z_m = table_z_m
+        self.capture_radius_mm = capture_radius_mm
+        self.settle_s = settle_s
+        self.held: str | None = None
+        self.log: list[str] = []
+
+    def surface_z(self, x_mm: float, y_mm: float) -> float:
+        return self.board_z_m if self.on_board(x_mm, y_mm) else self.table_z_m
+
+    def move(self, twin_id: str, x_mm: float, y_mm: float, z_m: float | None = None) -> None:
+        z = self.surface_z(x_mm, y_mm) if z_m is None else z_m
+        twin_id = str(twin_id)
+        x_m, y_m = x_mm / 1000.0, y_mm / 1000.0
+        api = getattr(getattr(self.client, "twins", None), "api", None)
+        teleport = getattr(api, "src_app_api_twins_teleport_twin_in_simulation", None)
+        if teleport is not None:
+            teleport(
+                twin_id,
+                {
+                    "position": {"x": x_m, "y": y_m, "z": z},
+                    "rotation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+                },
+            )
+        # Stored placement, used when the next simulation starts.
+        self.client.twin(twin_id=twin_id).edit_position(x=x_m, y=y_m, z=z)
+        self.positions[str(twin_id)] = (float(x_mm), float(y_mm))
+        if self.settle_s > 0:
+            time.sleep(self.settle_s)
+
+    def nearest(self, x_mm: float, y_mm: float) -> str | None:
+        best, best_d = None, self.capture_radius_mm
+        for twin_id, (px, py) in self.positions.items():
+            d = math.hypot(px - x_mm, py - y_mm)
+            if d <= best_d:
+                best, best_d = twin_id, d
+        return best
+
+    def on_event(self, event: str, x_mm: float, y_mm: float) -> None:
+        if event == "grasp":
+            self.held = self.nearest(x_mm, y_mm)
+            self.log.append(f"grasp at ({x_mm:.1f}, {y_mm:.1f}) -> {self.held or 'nothing'}")
+        elif event == "release" and self.held is not None:
+            twin_id, self.held = self.held, None
+            self.move(twin_id, x_mm, y_mm)
+            self.log.append(f"release {twin_id} at ({x_mm:.1f}, {y_mm:.1f})")

@@ -114,7 +114,7 @@
    -0.2031
   ],
   "axes": "arm forward = world -y (ranks increase toward -y, rank 1 nearest arm); files a->h increase toward +x",
-  "board_slab": "3 fixed custom GLB twins (frame/light/dark squares), top surface z=0.004 m, 220x220 mm incl. 10 mm frame, 25 mm squares, a1 dark; centred on board_center_m",
+  "board_slab": "fixed custom GLB twins: walnut frame + tray rims + clock case (board_frame), maple light squares (board_light), walnut dark squares (board_dark), brass trim (board_trim); squares top z=0.004 m, 220x220 mm incl. frame, 25 mm squares, a1 dark; centred on board_center_m",
   "top_surface_z_m": 0.004,
   "piece_base_z_m": 0.0043
  },
@@ -336,7 +336,7 @@
    }
   }
  },
- "scene_version": 2,
+ "scene_version": 3,
  "v1_backup": "scene_config_v1_backup.json",
  "board_twin_ids": {
   "board_frame": "d5183028-a450-47fc-a737-7541959b4e0c",
@@ -368,12 +368,18 @@
  "hero_camera_twin_id": "33e3e64c-495b-4d14-98d7-5ff1752328ce",
  "hero_camera_pose_world": {
   "xyz_m": [
-   0.25,
-   -0.47,
-   0.21
+   0.5,
+   -0.8,
+   0.4
   ],
-  "yaw_deg": 128.15722658736908,
-  "pitch_deg": 28.083183856842552
+  "yaw_deg": 126.29262972847958,
+  "pitch_deg": 20.69729579069919,
+  "look_at_m": [
+   0.03,
+   -0.16,
+   0.1
+  ],
+  "note": "pulled back to frame both players, the SO-101, the overhead boom, the board, trays and chess clock"
  },
  "visual_upgrade_results": {
   "custom_glb_in_mujoco": "works (movable pieces + fixed board), per-twin material colour via universal-schema patch; GLB vertex colours/multi-material are ignored (single flat colour per twin) so board is split into 3 twins",
@@ -384,31 +390,56 @@
   ]
  },
  "overhead_homography": {
-  "source": "measured on a real 640x360 MuJoCo latest-frame of this scene (arm parked); checker edges located to ~0.1 px, 0.691 px/mm, tests/fixtures/mujoco_overhead_start.png",
+  "source": "measured on a real 640x360 MuJoCo latest-frame of scene v3 (arm spawned parked); inner checker grid lines fitted to ~0.1 px, 17.35 px per 25 mm square, tests/fixtures/mujoco_overhead_start.png",
   "image_size_px": [
    640,
    360
   ],
   "board_corners_px": [
    [
-    250.45,
-    260.9
+    250.08,
+    261.26
    ],
    [
-    250.45,
-    122.7
+    250.08,
+    122.51
    ],
    [
-    388.6,
-    122.7
+    388.92,
+    122.51
    ],
    [
-    388.6,
-    260.9
+    388.92,
+    261.26
    ]
   ],
   "corner_order": "outer corner of the 8x8 playing area at a1, h1, h8, a8 (matches BoardGeometry.corners_mm())",
   "axes": "image +u follows world -y (rank 1 on the left, ranks increase to the right); image -v follows world +x (file a at the bottom, file h at the top)",
-  "note": "the catalog numbers (camera xyz, hfov 58.72) do not reproduce the real frame: board centre is at pixel (319.5, 191.8) not the frame centre, and the scale is 0.691 px/mm. In the render a1 is a LIGHT square although board slab notes say a1 dark; detect_board does not depend on that parity."
+  "note": "a1 is a dark square (standard parity) in scene v3; detect_board does not depend on that parity."
+ },
+ "spare_twin_ids": {
+  "spare_white_pawn": {
+   "twin_id": "1873dbdd-62bb-4f05-8df3-f7333c3e6acf",
+   "color": "white",
+   "kind": "p",
+   "x_mm": -101.2,
+   "y_mm": -119.1
+  }
+ },
+ "table": {
+  "piece_rest_z_m": 0.0018,
+  "top_surface_z_m": 0.0015,
+  "note": "oak tabletop 0.95 x 0.80 m, top at z=0.0015 m; pieces resting on the table sit at z=0.0018 m"
+ },
+ "prop_twin_ids": {
+  "board_trim": "1fdae4bf-4c2e-4384-9dab-0b8691b5277b",
+  "props_table": "5db65e04-1f1a-454c-a841-847c6ed9da86",
+  "props_rig": "2703b5be-8c52-4d25-b705-04824a4fd64e",
+  "props_felt": "3787b970-5cc1-4c30-93a5-f81f180b25fa",
+  "props_ivory": "0cc4a3d7-4751-459b-958a-0f096674516e",
+  "props_skin": "3309bfb2-b729-4b3f-b67d-cc039ec2b7d5",
+  "props_jacket_a": "2cef587b-368b-4397-8a8d-6d5cde2c268a",
+  "props_jacket_b": "a520c5dc-8c41-413e-9415-92264aaac991",
+  "spare_white_pawn": "1873dbdd-62bb-4f05-8df3-f7333c3e6acf"
  }
 }

@@ -38,8 +38,8 @@ from chess_arm.engine import ChessEngine
 from chess_arm.kinematics import E4_HOVER_60_MM_DEG, PARKED_POSE_DEG, solve_ik
 from chess_arm.metrics import TrialMetrics
 from chess_arm.planner import GRIPPER_OPEN_DEG, GRIPPER_SHUT_DEG, Planner, TrayState
-from chess_arm.robot import CyberwaveRobotBackend
-from chess_arm.vision import scene_homography
+from chess_arm.robot import CyberwaveRobotBackend, SimGraspAssist
+from chess_arm.vision import board_view_clear, scene_homography
 
 
 def _require_key() -> None:
@@ -92,44 +92,53 @@ def check_motion(backend: CyberwaveRobotBackend, scene: dict) -> int:
     return 0
 
 
-def live_demo(backend: CyberwaveRobotBackend, scene: dict) -> int:
-    geometry = geometry_from_scene(scene)
-    # Measured from a real MuJoCo frame, see config/scene_config.json.
-    homography = scene_homography(scene, geometry)
-    limits = backend.limits
-    trays = TrayState.build(geometry, limits)
-    trays.stock("white", "p")
-    trays.stock("black", "p")
-    engine = ChessEngine(scene.get("start_fen"), depth=8)
-    metrics = TrialMetrics()
-    planner = Planner(geometry, limits)
-    controller = ClosedLoopController(engine, backend, planner, trays, homography, metrics)
-    pieces = scene["piece_twin_ids"]
+def build_grasp_assist(backend: CyberwaveRobotBackend, scene: dict, geometry) -> SimGraspAssist:
+    """Every movable piece twin (board pieces and spares) at its start point."""
+    positions: dict[str, tuple[float, float]] = {}
+    for square, info in scene["piece_twin_ids"].items():
+        x_mm, y_mm, _z = geometry.square_center_mm(square)
+        positions[info["twin_id"]] = (x_mm, y_mm)
+    for info in scene.get("spare_twin_ids", {}).values():
+        positions[info["twin_id"]] = (info["x_mm"], info["y_mm"])
+    left, right = geometry.origin_x_mm, geometry.origin_x_mm + geometry.width_mm
+    far, near = geometry.origin_y_mm, geometry.near_edge_y_mm
 
-    base_z_m = piece_base_z_m(scene)
+    def on_board(x_mm: float, y_mm: float) -> bool:
+        return left <= x_mm <= right and far <= y_mm <= near
 
-    def place(square: str, x_mm: float, y_mm: float, z_m: float | None = None) -> None:
-        if z_m is None:
-            z_m = base_z_m
-        twin = backend.client.twin(twin_id=pieces[square]["twin_id"])
-        twin.edit_position(x=x_mm / 1000.0, y=y_mm / 1000.0, z=z_m)
-        # MuJoCo needs a moment to apply the edit and render a fresh frame.
-        time.sleep(PIECE_SETTLE_S)
+    return SimGraspAssist(
+        backend.client,
+        positions,
+        on_board=on_board,
+        board_z_m=piece_base_z_m(scene),
+        table_z_m=float(scene.get("table", {}).get("piece_rest_z_m", 0.0018)),
+        settle_s=PIECE_SETTLE_S,
+    )
 
-    def reset_pieces() -> None:
-        """Put every piece twin back on its start square.
 
-        Twin positions persist between runs, so a previous ``--demo`` leaves
-        the pawn on e4, c4 or off the board.
-        """
-        for square in pieces:
+def reset_scene_pieces(assist: SimGraspAssist, scene: dict, geometry) -> None:
+    """Put every piece twin back on its start square and the spares in their tray.
+
+    Twin positions persist between runs, so a previous ``--demo`` leaves
+    the pawn on c4, a spare on the board, or the stolen pawn on the table.
+    """
+    settle, assist.settle_s = assist.settle_s, 0.0
+    try:
+        for square, info in scene["piece_twin_ids"].items():
             x_mm, y_mm, _z = geometry.square_center_mm(square)
-            twin = backend.client.twin(twin_id=pieces[square]["twin_id"])
-            twin.edit_position(x=x_mm / 1000.0, y=y_mm / 1000.0, z=base_z_m)
-        time.sleep(PIECE_SETTLE_S)
+            assist.move(info["twin_id"], x_mm, y_mm)
+        for info in scene.get("spare_twin_ids", {}).values():
+            assist.move(info["twin_id"], info["x_mm"], info["y_mm"])
+    finally:
+        assist.settle_s = settle
+    time.sleep(PIECE_SETTLE_S)
 
-    print("live demo, MQTT on port 8883, simulation will be stopped on exit")
-    reset_pieces()
+
+def run_demo_sequence(controller: ClosedLoopController, assist: SimGraspAssist, scene: dict, geometry) -> dict:
+    """reset -> verify start -> legal e2e4 -> illegal e4c4 -> displaced king -> stolen pawn."""
+    engine = controller.engine
+    results: dict = {}
+    reset_scene_pieces(assist, scene, geometry)
     start = controller.observe().occupancy_map()
     expected = {
         chess.square_name(sq): "white" if piece.color else "black"
@@ -140,33 +149,79 @@ def live_demo(backend: CyberwaveRobotBackend, scene: dict) -> int:
         for sq in start
         if start[sq] != expected.get(sq, "empty")
     }
+    results["start_wrong"] = wrong
     if wrong:
         print(f"start position does not match {scene.get('start_fen')}: {wrong} (seen, expected)")
-        return 1
+        return results
     print("start position verified from the camera")
+
+    def twin_on(square: str) -> str:
+        x_mm, y_mm, _z = geometry.square_center_mm(square)
+        twin_id = assist.nearest(x_mm, y_mm)
+        if twin_id is None:
+            raise RuntimeError(f"no piece twin is tracked on {square}")
+        return twin_id
+
+    def human_move(square: str, x_mm: float, y_mm: float, z_m: float | None = None) -> None:
+        assist.move(twin_on(square), x_mm, y_mm, z_m)
+
     x_mm, y_mm, _z = geometry.square_center_mm("e4")
-    place("e2", x_mm, y_mm)
-    legal = controller.settle_human_turn()
-    _print_turn("legal e2e4", legal)
-    if not legal.ok:
-        return 1
+    human_move("e2", x_mm, y_mm)
+    results["legal"] = controller.settle_human_turn()
+    _print_turn("legal e2e4", results["legal"])
+    if not results["legal"].ok:
+        return results
 
     x_mm, y_mm, _z = geometry.square_center_mm("c4")
-    place("e2", x_mm, y_mm)
-    illegal = controller.settle_human_turn()
-    _print_turn("illegal e4c4", illegal)
+    human_move("e4", x_mm, y_mm)
+    results["illegal"] = controller.settle_human_turn()
+    _print_turn("illegal e4c4", results["illegal"])
 
-    king = next(square for square, info in pieces.items() if info["piece"] == "black_king")
+    king = chess.square_name(engine.board.king(chess.BLACK))
     kx, ky, _z = geometry.square_center_mm(king)
-    place(king, kx + 7.5, ky)
-    displaced = controller.settle_human_turn()
-    _print_turn("displaced king", displaced)
+    # Nudge the king 12 mm toward rank 9, past the back edge of e8. Nudging it
+    # sideways makes the tall king's cross spill into f8 or d8; this way it stays on
+    # e8 and reads 6.7 mm off centre (threshold 6 mm).
+    human_move(king, kx, ky - 12.0)
+    results["displaced"] = controller.settle_human_turn()
+    _print_turn(f"displaced king ({king})", results["displaced"])
 
-    place("e2", 450.0, -20.0, z_m=0.05)
-    stolen = controller.settle_human_turn()
-    _print_turn("stolen pawn", stolen)
+    pawn = next(
+        chess.square_name(sq)
+        for sq, piece in engine.board.piece_map().items()
+        if piece.piece_type == chess.PAWN and piece.color == chess.WHITE
+    )
+    # The thief sets the pawn down on the table beyond the h-file, out of the overhead view.
+    human_move(pawn, 300.0, -40.0)
+    results["stolen"] = controller.settle_human_turn()
+    _print_turn(f"stolen pawn ({pawn})", results["stolen"])
+    return results
+
+
+def live_demo(backend: CyberwaveRobotBackend, scene: dict) -> int:
+    geometry = geometry_from_scene(scene)
+    # Measured from a real MuJoCo frame, see config/scene_config.json.
+    homography = scene_homography(scene, geometry)
+    backend.view_check = lambda frame: board_view_clear(frame, homography, geometry)
+    assist = build_grasp_assist(backend, scene, geometry)
+    backend.grasp_assist = assist
+    limits = backend.limits
+    trays = TrayState.build(geometry, limits)
+    spares = scene.get("spare_twin_ids", {})
+    for info in spares.values():
+        trays.stock(info["color"], info["kind"])
+    if not spares:
+        trays.stock("white", "p")
+    engine = ChessEngine(scene.get("start_fen"), depth=8)
+    metrics = TrialMetrics()
+    planner = Planner(geometry, limits)
+    controller = ClosedLoopController(engine, backend, planner, trays, homography, metrics)
+
+    print("live demo, MQTT on port 8883, simulation will be stopped on exit")
+    results = run_demo_sequence(controller, assist, scene, geometry)
     print(metrics.to_markdown())
-    return 0 if illegal.ok and displaced.ok and stolen.ok else 1
+    keys = ("legal", "illegal", "displaced", "stolen")
+    return 0 if all(key in results and results[key].ok for key in keys) else 1
 
 
 def _print_turn(title: str, result) -> None:

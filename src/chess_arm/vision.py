@@ -328,9 +328,10 @@ def detect_board(
     *,
     inset_mm: float = 2.5,
     samples: int = 17,
-    foreground_distance: float = 46.0,
+    foreground_distance: float = 55.0,
     min_fraction: float = 0.08,
-    white_luma: float = 130.0,
+    white_luma: float = 115.0,
+    core_radius_mm: float = 2.5,
     background_radius: int = 3,
 ) -> BoardObservation:
     """Occupancy and centroid offset of every square.
@@ -406,8 +407,15 @@ def detect_board(
         points = kept[foreground]
         centroid_x = float(np.mean(points[:, 0]))
         centroid_y = float(np.mean(points[:, 1]))
-        luma = _luma(colours[foreground]).mean()
-        occupancy = "white" if float(luma) >= white_luma else "black"
+        # Colour from the piece's core: samples within ``core_radius_mm`` of
+        # the foreground centroid. The mean over all foreground pixels
+        # includes the piece's grey side wall and cast shadow, which pulled
+        # the shaded white rook on h1 under the threshold when the frame was
+        # darkened. The core stays ivory for white pieces and dark for black.
+        fg_luma = _luma(colours[foreground])
+        near_core = np.hypot(points[:, 0] - centroid_x, points[:, 1] - centroid_y) <= core_radius_mm
+        luma = float(np.median(fg_luma[near_core])) if np.any(near_core) else float(fg_luma.mean())
+        occupancy = "white" if luma >= white_luma else "black"
         sightings[square] = SquareSighting(
             square=square,
             occupancy=occupancy,
@@ -441,3 +449,54 @@ def _piece_rgb(color: str) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     if color == "black":
         return _BLACK_RIM_RGB, _BLACK_BODY_RGB
     raise ValueError(f"piece color must be 'white' or 'black', got {color!r}")
+
+
+def board_ring_occlusion(
+    image: np.ndarray,
+    homography: PlanarHomography,
+    geometry: BoardGeometry,
+    *,
+    ring_offset_mm: float = 5.0,
+    samples_per_side: int = 64,
+    deviation: float = 60.0,
+) -> float:
+    """Fraction of the board frame ring that does not look like the frame.
+
+    The ring runs ``ring_offset_mm`` outside the 8×8 playing area, on the
+    walnut frame. Nothing belongs there, so anything that differs strongly
+    from the ring's median colour is the arm (or a hand) between the camera
+    and the board. The all-zero SO-101 pose lies right across the board and
+    crosses the ring twice, which reads as roughly a quarter of the ring.
+    """
+    if image.ndim != 3 or image.shape[2] != 3:
+        raise ValueError("board_ring_occlusion expects an RGB image of shape (H, W, 3)")
+    height, width = image.shape[:2]
+    left = geometry.origin_x_mm - ring_offset_mm
+    right = geometry.origin_x_mm + geometry.width_mm + ring_offset_mm
+    near = geometry.near_edge_y_mm + ring_offset_mm
+    far = geometry.origin_y_mm - ring_offset_mm
+    t = np.linspace(0.0, 1.0, samples_per_side, endpoint=False)
+    xs = np.concatenate([left + (right - left) * t, np.full_like(t, right), right - (right - left) * t, np.full_like(t, left)])
+    ys = np.concatenate([np.full_like(t, near), near + (far - near) * t, np.full_like(t, far), far - (far - near) * t])
+    pixels = homography.mm_to_pixel(np.stack([xs, ys], axis=1))
+    cols = np.rint(pixels[:, 0]).astype(np.int32)
+    rows = np.rint(pixels[:, 1]).astype(np.int32)
+    inside = (cols >= 0) & (cols < width) & (rows >= 0) & (rows < height)
+    if not np.any(inside):
+        return 1.0
+    colours = image[rows[inside], cols[inside]].astype(np.float32)
+    median = np.median(colours, axis=0)
+    off = np.linalg.norm(colours - median, axis=1) > deviation
+    missing = float(np.count_nonzero(~inside)) / float(len(inside))
+    return float(np.count_nonzero(off)) / float(len(inside)) + missing
+
+
+def board_view_clear(
+    image: np.ndarray,
+    homography: PlanarHomography,
+    geometry: BoardGeometry,
+    *,
+    max_occluded: float = 0.10,
+) -> bool:
+    """True when nothing stands between the overhead camera and the board."""
+    return board_ring_occlusion(image, homography, geometry) <= max_occluded
