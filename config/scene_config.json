@@ -382,5 +382,33 @@
    "overhead_frame_refined_arm_zero_pose.png (arm at zero pose occludes board)",
    "hero_frame_refined.png"
   ]
+ },
+ "overhead_homography": {
+  "source": "measured on a real 640x360 MuJoCo latest-frame of this scene (arm parked); checker edges located to ~0.1 px, 0.691 px/mm, tests/fixtures/mujoco_overhead_start.png",
+  "image_size_px": [
+   640,
+   360
+  ],
+  "board_corners_px": [
+   [
+    250.45,
+    260.9
+   ],
+   [
+    250.45,
+    122.7
+   ],
+   [
+    388.6,
+    122.7
+   ],
+   [
+    388.6,
+    260.9
+   ]
+  ],
+  "corner_order": "outer corner of the 8x8 playing area at a1, h1, h8, a8 (matches BoardGeometry.corners_mm())",
+  "axes": "image +u follows world -y (rank 1 on the left, ranks increase to the right); image -v follows world +x (file a at the bottom, file h at the top)",
+  "note": "the catalog numbers (camera xyz, hfov 58.72) do not reproduce the real frame: board centre is at pixel (319.5, 191.8) not the frame centre, and the scale is 0.691 px/mm. In the render a1 is a LIGHT square although board slab notes say a1 dark; detect_board does not depend on that parity."
  }
 }

@@ -23,7 +23,7 @@ from typing import Sequence
 
 import numpy as np
 
-from chess_arm.board import BoardGeometry
+from chess_arm.board import BoardGeometry, square_to_grid
 
 try:
     import cv2
@@ -143,27 +143,71 @@ def nadir_homography(
     camera_xy_mm: tuple[float, float],
     camera_height_mm: float,
     image_size: tuple[int, int],
-    hfov_deg: float,
+    vfov_deg: float,
 ) -> PlanarHomography:
-    """Homography for a camera on the board normal, looking straight down.
+    """Ideal-pinhole homography for the MuJoCo overhead camera.
 
-    Image +u follows world +x. Image +v points toward world -y, so rank 8
-    (far from the arm) is toward the bottom of a 640×360 MuJoCo frame when
-    the camera sits over the board centre. ``hfov_deg`` is the horizontal
-    field of view. Square pixels are assumed.
+    This is only a first guess. The real Cyberwave ``standard-cam`` does not
+    match its catalog numbers (its principal point sits ~12 px below the
+    frame centre and its scale is ~8 % larger), so the live demo uses
+    :func:`calibrated_homography` with corners measured from a real frame.
+
+    The camera looks straight down and its image is rotated against the
+    board: image ``+u`` follows world ``-y`` (ranks increase to the right,
+    rank 1 on the left) and image ``-v`` follows world ``+x`` (files increase
+    upward, file ``h`` at the top). ``vfov_deg`` is the *vertical* field of
+    view, which is what matches the measured scale of the 640×360 frame.
+    Square pixels are assumed.
     """
     width, height = image_size
-    focal = (width / 2.0) / math.tan(math.radians(hfov_deg) / 2.0)
+    focal = (height / 2.0) / math.tan(math.radians(vfov_deg) / 2.0)
     camera_x, camera_y = camera_xy_mm
 
     def project(x_mm: float, y_mm: float) -> tuple[float, float]:
-        u_px = width / 2.0 + focal * (x_mm - camera_x) / camera_height_mm
-        v_px = height / 2.0 - focal * (y_mm - camera_y) / camera_height_mm
+        u_px = width / 2.0 - focal * (y_mm - camera_y) / camera_height_mm
+        v_px = height / 2.0 - focal * (x_mm - camera_x) / camera_height_mm
         return (u_px, v_px)
 
     corners = np.asarray(geometry.corners_mm(), dtype=np.float64)
     pixels = np.asarray([project(x_mm, y_mm) for x_mm, y_mm in corners], dtype=np.float64)
     return PlanarHomography.estimate(corners, pixels)
+
+
+def calibrated_homography(
+    geometry: BoardGeometry,
+    corners_px: Sequence[Sequence[float]],
+) -> PlanarHomography:
+    """Homography from the four measured pixel corners of the 8×8 playing area.
+
+    ``corners_px`` follows :meth:`BoardGeometry.corners_mm`, which is the
+    outer corner of ``a1``, ``h1``, ``h8`` and ``a8`` in that order, each as
+    ``(u, v)`` in image pixels.
+    """
+    pixels = np.asarray(corners_px, dtype=np.float64).reshape(-1, 2)
+    if pixels.shape != (4, 2):
+        raise ValueError("calibrated_homography needs four (u, v) corners: a1, h1, h8, a8")
+    corners = np.asarray(geometry.corners_mm(), dtype=np.float64)
+    return PlanarHomography.estimate(corners, pixels)
+
+
+def scene_homography(scene: dict, geometry: BoardGeometry) -> PlanarHomography:
+    """The overhead homography for a ``scene_config.json`` dictionary.
+
+    Uses the measured ``overhead_homography.board_corners_px`` when the
+    scene has them and otherwise falls back to the ideal pinhole guess.
+    """
+    calibration = scene.get("overhead_homography")
+    if calibration:
+        return calibrated_homography(geometry, calibration["board_corners_px"])
+    camera = scene["camera_pose_world"]["xyz_m"]
+    resolution = scene["camera_resolution"]
+    return nadir_homography(
+        geometry,
+        (camera[0] * 1000.0, camera[1] * 1000.0),
+        camera[2] * 1000.0,
+        (int(resolution["sim_latest_frame_px"][0]), int(resolution["sim_latest_frame_px"][1])),
+        float(resolution["hfov_deg"]),
+    )
 
 
 def default_pixel_corners(width: int, height: int) -> np.ndarray:
@@ -287,41 +331,77 @@ def detect_board(
     foreground_distance: float = 46.0,
     min_fraction: float = 0.08,
     white_luma: float = 130.0,
+    background_radius: int = 3,
 ) -> BoardObservation:
     """Occupancy and centroid offset of every square.
 
-    Each square is sampled on a millimetre grid, projected into the image,
-    and split by colour distance from the median pixel. The median stays
-    on the wood when a piece covers well under half the square, which is
-    why the pieces are drawn smaller than a square. White versus black is
-    the mean luminance of those foreground pixels. The offset is the
-    foreground centroid minus the square centre, in millimetres.
+    Each square is sampled on a millimetre grid and projected into the image.
+    Pixels are split into board and foreground by colour distance from the
+    *background colour of that square*: the median of the quiet (low spread)
+    squares of the same checker parity within ``background_radius`` squares.
+    That is what makes it work when a piece covers most of a square, as the
+    real 21 mm bases do on 25 mm squares, where the square's own median pixel
+    is the piece. It does not assume which parity is light, so a board built
+    with a1 light or dark both work. White versus black is the mean
+    luminance of the foreground pixels. The offset is the foreground centroid
+    minus the square centre, in millimetres.
     """
     if image.ndim != 3 or image.shape[2] != 3:
         raise ValueError("detect_board expects an RGB image of shape (H, W, 3)")
     height, width = image.shape[:2]
-    sightings: dict[str, SquareSighting] = {}
-    for square in geometry.squares():
+    names = geometry.squares()
+    seen: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    medians: dict[str, np.ndarray] = {}
+    spreads: dict[str, float] = {}
+    for square in names:
         samples_mm = _square_samples(geometry, square, inset_mm, samples)
         pixels = homography.mm_to_pixel(samples_mm)
         cols = np.rint(pixels[:, 0]).astype(np.int32)
         rows = np.rint(pixels[:, 1]).astype(np.int32)
         inside = (cols >= 0) & (cols < width) & (rows >= 0) & (rows < height)
         if int(np.count_nonzero(inside)) < max(8, samples):
-            centre = geometry.square_center_mm(square)
-            sightings[square] = SquareSighting(square, "empty", (0.0, 0.0), (centre[0], centre[1]))
             continue
         colours = image[rows[inside], cols[inside]].astype(np.float32)
-        kept = samples_mm[inside]
         median = np.median(colours, axis=0)
-        distance = np.linalg.norm(colours - median, axis=1)
+        seen[square] = (colours, samples_mm[inside])
+        medians[square] = median
+        spreads[square] = float(np.percentile(np.linalg.norm(colours - median, axis=1), 90))
+
+    def parity(square: str) -> int:
+        file, rank = square_to_grid(square)
+        return (file + rank) % 2
+
+    def background(square: str) -> np.ndarray:
+        file, rank = square_to_grid(square)
+        for radius in (background_radius, 8):
+            near = [
+                other
+                for other in medians
+                if parity(other) == parity(square)
+                and max(abs(square_to_grid(other)[0] - file), abs(square_to_grid(other)[1] - rank))
+                <= radius
+            ]
+            if near:
+                break
+        else:  # pragma: no cover - a square always has itself
+            return medians[square]
+        near.sort(key=lambda other: spreads[other])
+        quiet = near[: max(1, (len(near) + 1) // 2)]
+        return np.median(np.stack([medians[other] for other in quiet]), axis=0)
+
+    sightings: dict[str, SquareSighting] = {}
+    for square in names:
+        centre_x, centre_y, _centre_z = geometry.square_center_mm(square)
+        empty = SquareSighting(square, "empty", (0.0, 0.0), (centre_x, centre_y))
+        if square not in seen:
+            sightings[square] = empty
+            continue
+        colours, kept = seen[square]
+        distance = np.linalg.norm(colours - background(square), axis=1)
         foreground = distance >= foreground_distance
         fraction = float(np.count_nonzero(foreground)) / float(len(foreground))
-        centre_x, centre_y, _centre_z = geometry.square_center_mm(square)
         if fraction < min_fraction:
-            sightings[square] = SquareSighting(
-                square, "empty", (0.0, 0.0), (centre_x, centre_y)
-            )
+            sightings[square] = empty
             continue
         points = kept[foreground]
         centroid_x = float(np.mean(points[:, 0]))

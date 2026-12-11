@@ -23,10 +23,14 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+PIECE_SETTLE_S = 1.5
 sys.path.insert(0, str(ROOT / "src"))
+
+import chess
 
 from chess_arm.board import geometry_from_scene, piece_base_z_m
 from chess_arm.controller import ClosedLoopController
@@ -35,7 +39,7 @@ from chess_arm.kinematics import E4_HOVER_60_MM_DEG, PARKED_POSE_DEG, solve_ik
 from chess_arm.metrics import TrialMetrics
 from chess_arm.planner import GRIPPER_OPEN_DEG, GRIPPER_SHUT_DEG, Planner, TrayState
 from chess_arm.robot import CyberwaveRobotBackend
-from chess_arm.vision import nadir_homography
+from chess_arm.vision import scene_homography
 
 
 def _require_key() -> None:
@@ -90,15 +94,8 @@ def check_motion(backend: CyberwaveRobotBackend, scene: dict) -> int:
 
 def live_demo(backend: CyberwaveRobotBackend, scene: dict) -> int:
     geometry = geometry_from_scene(scene)
-    camera = scene["camera_pose_world"]["xyz_m"]
-    resolution = scene["camera_resolution"]["sim_latest_frame_px"]
-    homography = nadir_homography(
-        geometry,
-        (camera[0] * 1000.0, camera[1] * 1000.0),
-        camera[2] * 1000.0,
-        (int(resolution[0]), int(resolution[1])),
-        float(scene["camera_resolution"]["hfov_deg"]),
-    )
+    # Measured from a real MuJoCo frame, see config/scene_config.json.
+    homography = scene_homography(scene, geometry)
     limits = backend.limits
     trays = TrayState.build(geometry, limits)
     trays.stock("white", "p")
@@ -116,8 +113,37 @@ def live_demo(backend: CyberwaveRobotBackend, scene: dict) -> int:
             z_m = base_z_m
         twin = backend.client.twin(twin_id=pieces[square]["twin_id"])
         twin.edit_position(x=x_mm / 1000.0, y=y_mm / 1000.0, z=z_m)
+        # MuJoCo needs a moment to apply the edit and render a fresh frame.
+        time.sleep(PIECE_SETTLE_S)
+
+    def reset_pieces() -> None:
+        """Put every piece twin back on its start square.
+
+        Twin positions persist between runs, so a previous ``--demo`` leaves
+        the pawn on e4, c4 or off the board.
+        """
+        for square in pieces:
+            x_mm, y_mm, _z = geometry.square_center_mm(square)
+            twin = backend.client.twin(twin_id=pieces[square]["twin_id"])
+            twin.edit_position(x=x_mm / 1000.0, y=y_mm / 1000.0, z=base_z_m)
+        time.sleep(PIECE_SETTLE_S)
 
     print("live demo, MQTT on port 8883, simulation will be stopped on exit")
+    reset_pieces()
+    start = controller.observe().occupancy_map()
+    expected = {
+        chess.square_name(sq): "white" if piece.color else "black"
+        for sq, piece in engine.board.piece_map().items()
+    }
+    wrong = {
+        sq: (start[sq], expected.get(sq, "empty"))
+        for sq in start
+        if start[sq] != expected.get(sq, "empty")
+    }
+    if wrong:
+        print(f"start position does not match {scene.get('start_fen')}: {wrong} (seen, expected)")
+        return 1
+    print("start position verified from the camera")
     x_mm, y_mm, _z = geometry.square_center_mm("e4")
     place("e2", x_mm, y_mm)
     legal = controller.settle_human_turn()

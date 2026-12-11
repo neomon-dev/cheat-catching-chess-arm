@@ -1,9 +1,12 @@
 """Homography round-trip and occupancy on rendered pixels."""
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
 
-from chess_arm.board import BoardGeometry
+from chess_arm.board import BoardGeometry, geometry_from_scene
 from chess_arm.sabotage import classify
 from chess_arm.vision import (
     PlanarHomography,
@@ -11,6 +14,8 @@ from chess_arm.vision import (
     SyntheticOverheadCamera,
     detect_board,
     dlt_homography,
+    nadir_homography,
+    scene_homography,
 )
 import chess
 
@@ -118,3 +123,86 @@ def test_starting_position_colors_match_python_chess():
         assert color == expected.get(square, "empty")
     verdict = classify(board, seen)
     assert verdict.kind == "no_change"
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "tests" / "fixtures" / "mujoco_overhead_start.png"
+
+
+def _real_frame_rgb():
+    cv2 = pytest.importorskip("cv2")
+    bgr = cv2.imread(str(FIXTURE))
+    assert bgr is not None and bgr.shape == (360, 640, 3)
+    return np.ascontiguousarray(bgr[..., ::-1])
+
+
+def _scene():
+    return json.loads((ROOT / "config" / "scene_config.json").read_text(encoding="utf-8"))
+
+
+def _expected_from_scene(scene):
+    expected = {}
+    for square, info in scene["piece_twin_ids"].items():
+        expected[square] = "white" if info["piece"].startswith("white") else "black"
+    return expected
+
+
+def test_scene_pieces_match_start_fen():
+    scene = _scene()
+    board = chess.Board(scene["start_fen"])
+    fen_pieces = {
+        chess.square_name(square): ("white_" if piece.color else "black_") + chess.piece_name(piece.piece_type)
+        for square, piece in board.piece_map().items()
+    }
+    twins = {square: info["piece"] for square, info in scene["piece_twin_ids"].items()}
+    assert twins == fen_pieces
+
+
+def test_real_mujoco_frame_classifies_all_64_squares():
+    scene = _scene()
+    geometry = geometry_from_scene(scene)
+    homography = scene_homography(scene, geometry)
+    seen = detect_board(_real_frame_rgb(), homography, geometry).occupancy_map()
+    expected = _expected_from_scene(scene)
+    wrong = {s: (seen[s], expected.get(s, "empty")) for s in seen if seen[s] != expected.get(s, "empty")}
+    assert len(seen) == 64
+    assert wrong == {}
+
+
+def test_real_mujoco_frame_offsets_stay_under_the_displacement_threshold():
+    scene = _scene()
+    geometry = geometry_from_scene(scene)
+    homography = scene_homography(scene, geometry)
+    observation = detect_board(_real_frame_rgb(), homography, geometry)
+    for square in _expected_from_scene(scene):
+        dx, dy = observation.offset_mm(square)
+        assert (dx * dx + dy * dy) ** 0.5 < 5.0, square
+    verdict = classify(chess.Board(scene["start_fen"]), observation)
+    assert verdict.kind == "no_change"
+
+
+@pytest.mark.parametrize("shift_px", [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)])
+def test_real_mujoco_frame_tolerates_one_pixel_of_calibration_error(shift_px):
+    scene = _scene()
+    geometry = geometry_from_scene(scene)
+    moved = [
+        [u + shift_px[0], v + shift_px[1]] for u, v in scene["overhead_homography"]["board_corners_px"]
+    ]
+    scene = {**scene, "overhead_homography": {**scene["overhead_homography"], "board_corners_px": moved}}
+    seen = detect_board(_real_frame_rgb(), scene_homography(scene, geometry), geometry).occupancy_map()
+    expected = _expected_from_scene(scene)
+    assert {s for s in seen if seen[s] != expected.get(s, "empty")} == set()
+
+
+def test_the_old_catalog_homography_does_not_fit_the_real_frame():
+    """Regression: the pinhole guess from the catalog numbers is ~6 px off."""
+    scene = _scene()
+    geometry = geometry_from_scene(scene)
+    camera = scene["camera_pose_world"]["xyz_m"]
+    guess = nadir_homography(
+        geometry, (camera[0] * 1000.0, camera[1] * 1000.0), camera[2] * 1000.0, (640, 360), 58.72
+    )
+    measured = scene_homography(scene, geometry)
+    corners = np.asarray(geometry.corners_mm(), dtype=np.float64)
+    gap = np.abs(guess.mm_to_pixel(corners) - measured.mm_to_pixel(corners)).max()
+    assert 3.0 < gap < 20.0  # the right orientation, but not good enough to classify squares
