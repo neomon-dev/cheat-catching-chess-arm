@@ -508,6 +508,8 @@ class CyberwaveRobotBackend:
     def execute(self, trajectory: Trajectory) -> None:
         if self._robot is None:
             raise RuntimeError("CyberwaveRobotBackend.connect() has not been called")
+        if self.grasp_assist is not None and hasattr(self.grasp_assist, "begin_trajectory"):
+            self.grasp_assist.begin_trajectory()
         last: dict[str, float] | None = None
         for pose in trajectory.poses:
             commanded = self.limits.clamp(pose.joints)
@@ -523,6 +525,10 @@ class CyberwaveRobotBackend:
                     self.grasp_assist.on_event(pose.event, pose.x_mm, pose.y_mm)
         if last is not None:
             self._require_encoders(last)
+        if self.grasp_assist is not None and hasattr(self.grasp_assist, "settle_recent"):
+            if self.park_before_capture:
+                self.park()
+            self.grasp_assist.settle_recent()
 
     def capture_frame(self) -> np.ndarray:
         """One overhead frame as RGB, taken from the parked pose.
@@ -882,6 +888,7 @@ class SimGraspAssist:
         self.settle_s = settle_s
         self.held: str | None = None
         self.log: list[str] = []
+        self._recent: list[tuple[str, float, float]] = []
 
     def surface_z(self, x_mm: float, y_mm: float) -> float:
         return self.board_z_m if self.on_board(x_mm, y_mm) else self.table_z_m
@@ -921,4 +928,26 @@ class SimGraspAssist:
         elif event == "release" and self.held is not None:
             twin_id, self.held = self.held, None
             self.move(twin_id, x_mm, y_mm)
+            self._recent.append((twin_id, float(x_mm), float(y_mm)))
             self.log.append(f"release {twin_id} at ({x_mm:.1f}, {y_mm:.1f})")
+
+    def begin_trajectory(self) -> None:
+        self._recent.clear()
+
+    def settle_recent(self) -> None:
+        """Re-place recently released pieces upright after the arm has parked clear."""
+        if not self._recent:
+            return
+        pending = list(self._recent)
+        self._recent.clear()
+        if self.settle_s > 0:
+            time.sleep(self.settle_s)
+        saved_settle = self.settle_s
+        self.settle_s = 0.0
+        try:
+            for twin_id, x_mm, y_mm in pending:
+                self.move(twin_id, x_mm, y_mm)
+        finally:
+            self.settle_s = saved_settle
+        if self.settle_s > 0:
+            time.sleep(self.settle_s)
