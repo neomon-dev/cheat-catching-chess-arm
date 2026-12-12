@@ -8,8 +8,8 @@ being quietly clamped. The robot backend still clamps at command time.
 
 The ramp is paced for a soft position servo (the MuJoCo SO-101 actuators
 are ``kp=50`` with a 3.5 N·m cap): each segment gets enough samples that no
-joint moves more than :data:`MAX_STEP_DEG` per sample, with a smoothstep
-ease so the arm starts and stops gently, and the keyframes carry a short
+joint moves more than :data:`MAX_STEP_DEG` per sample, with a cosine
+ease (:func:`ease_cosine`) so the arm starts and stops gently, and the keyframes carry a short
 ``hold_s`` dwell so the arm has actually arrived (and the jaws have
 actually closed or opened) before the next segment or the grasp assist
 acts. The final ``retreat`` keyframe carries a ``clear`` event: the arm
@@ -54,8 +54,16 @@ MAX_STEP_DEG = 3.5
 MIN_SEGMENT_STEPS = 3
 # Dwell after a keyframe so the soft servo arrives before the next move.
 HOLD_TRAVEL_S = 0.1
-HOLD_SETTLE_S = 0.3
-HOLD_JAWS_S = 0.6
+HOLD_SETTLE_S = 0.25
+HOLD_JAWS_S = 0.5
+# A cosine ease peaks at pi/2 times the average rate, at mid-segment.
+EASE_PEAK_RATE = math.pi / 2.0
+
+
+def ease_cosine(t: float) -> float:
+    """Cosine ease-in/ease-out: 0 at t=0, 1 at t=1, zero velocity at both ends."""
+    t = min(1.0, max(0.0, float(t)))
+    return 0.5 * (1.0 - math.cos(math.pi * t))
 
 
 CARRY_EVENT = "carry"
@@ -429,7 +437,8 @@ def ramp(
     ``max_step_deg`` a segment gets as many samples as its largest joint
     move needs (at least :data:`MIN_SEGMENT_STEPS`), so a long swing is
     slow-and-smooth and a short nudge is not padded. ``ease`` applies a
-    smoothstep to the blend so each segment starts and ends at rest.
+    cosine ease (:func:`ease_cosine`) to the blend so each segment
+    starts and ends at rest.
 
     The event and the ``hold_s`` dwell stay on the keyframe itself, which is
     the last sample of each segment, so a grasp fires at the closed pose and
@@ -451,7 +460,7 @@ def ramp(
         for sample in range(1, count + 1):
             blend = sample / count
             if ease:
-                blend = blend * blend * (3.0 - 2.0 * blend)
+                blend = ease_cosine(blend)
             last = sample == count
             joints = {
                 name: start.joints[name] + blend * (end.joints[name] - start.joints[name])
@@ -481,14 +490,14 @@ def segment_steps(
 ) -> int:
     """Samples a move needs so no joint exceeds ``max_step_deg`` per sample.
 
-    A smoothstep peaks at 1.5 times the average rate, so eased segments get
-    that many more samples to keep the same peak step.
+    A cosine ease peaks at pi/2 times the average rate, so eased segments
+    get that many more samples to keep the same peak step.
     """
     delta = max(
         (abs(end[name] - start[name]) for name in CANONICAL_JOINTS if name in start and name in end),
         default=0.0,
     )
-    peak = 1.5 if ease else 1.0
+    peak = EASE_PEAK_RATE if ease else 1.0
     return max(MIN_SEGMENT_STEPS, math.ceil(peak * delta / max_step_deg))
 
 
@@ -503,8 +512,7 @@ def glide_path(
     count = segment_steps(start, end, max_step_deg)
     path: list[dict[str, float]] = []
     for sample in range(1, count + 1):
-        blend = sample / count
-        blend = blend * blend * (3.0 - 2.0 * blend)
+        blend = ease_cosine(sample / count)
         path.append(
             {
                 name: (start[name] + blend * (end[name] - start[name])) if name in start else end[name]

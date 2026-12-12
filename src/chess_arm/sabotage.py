@@ -8,6 +8,7 @@ decides which of the following happened:
 * the colour map matches exactly one legal move (promotions of the same
   from-to prefer a queen, because colour cannot tell the pieces apart)
 * one piece changed squares and that relocation is not legal
+* a white and a black piece traded squares (two squares swap colours)
 * one or more pieces vanished and no arrival explains them
 
 Castling, en passant, and captures are legal when the resulting colours
@@ -39,6 +40,7 @@ STOLEN_PIECE = "stolen_piece"
 DISPLACED_PIECE = "displaced_piece"
 NO_CHANGE = "no_change"
 EXTRA_PIECE = "extra_piece"
+SWAPPED_PIECES = "swapped_pieces"
 UNEXPLAINED = "unexplained"
 
 
@@ -201,6 +203,28 @@ def classify(
                 "warning",
             ),
         )
+    swap = _swapped_pair(lost, gained, flipped)
+    if swap is not None:
+        first, second = swap
+        first_piece = board.piece_at(chess.parse_square(first))
+        second_piece = board.piece_at(chess.parse_square(second))
+        first_name = KIND_NAME.get(first_piece.symbol().lower(), "piece") if first_piece else "piece"
+        second_name = KIND_NAME.get(second_piece.symbol().lower(), "piece") if second_piece else "piece"
+        return Verdict(
+            kind=SWAPPED_PIECES,
+            detail=f"swapped pieces: {first} <-> {second} ({first_name} and {second_name} traded squares)",
+            source_square=first,
+            offending_square=second,
+            alert=_alert(
+                "cheating_detected",
+                f"Cheating detected: pieces on {first} and {second} swapped",
+                (
+                    f"The {first_name} on {first} and the {second_name} on {second} traded squares "
+                    "without a move. Swapping them back through a free square."
+                ),
+                "warning",
+            ),
+        )
     if gained and len(gained) == 1 and not lost and not flipped:
         square, color = gained[0]
         return Verdict(
@@ -337,6 +361,20 @@ def _single_relocation(
         dest, _previous, arrived = flipped[0]
         if color == arrived:
             return source, dest, color
+    return None
+
+
+def _swapped_pair(
+    lost: list[tuple[str, str]],
+    gained: list[tuple[str, str]],
+    flipped: list[tuple[str, str, str]],
+) -> tuple[str, str] | None:
+    """Two occupied squares exchanged colours and nothing else changed."""
+    if lost or gained or len(flipped) != 2:
+        return None
+    (first, first_before, first_after), (second, second_before, second_after) = flipped
+    if first_before == second_after and second_before == first_after:
+        return first, second
     return None
 
 

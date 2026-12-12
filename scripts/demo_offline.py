@@ -22,8 +22,8 @@ from chess_arm.controller import DEFAULT_FEN, build_offline_cell, reach_summary
 SCENE = Path(__file__).resolve().parents[1] / "config" / "scene_config.json"
 
 
-def showcase_fen() -> str:
-    """The live scene's start position (the 12-piece showcase), else the default."""
+def scene_start_fen() -> str:
+    """The live scene's start position (six pieces), else the default."""
     try:
         return json.loads(SCENE.read_text(encoding="utf-8")).get("start_fen") or DEFAULT_FEN
     except (OSError, ValueError):
@@ -31,17 +31,17 @@ def showcase_fen() -> str:
 
 
 def main() -> int:
-    cell = build_offline_cell(showcase_fen(), depth=8)
+    cell = build_offline_cell(scene_start_fen(), depth=8)
     engine_line = cell.engine.backend
     if cell.engine.stockfish_path:
         engine_line += f" ({cell.engine.stockfish_path})"
     else:
         engine_line += " (deterministic minimax fallback)"
     geometry = cell.geometry
-    print("Cheat-Catching Robot Chess Arm — Phase 1 offline demo")
+    print("Cheat-Catching Robot Chess Arm - offline demo")
     print(f"Engine: {engine_line}")
     print(
-        f"Board: {geometry.width_mm:.0f}×{geometry.height_mm:.0f} mm, "
+        f"Board: {geometry.width_mm:.0f}x{geometry.height_mm:.0f} mm, "
         f"origin ({geometry.origin_x_mm:.0f}, {geometry.origin_y_mm:.0f}) mm, "
         f"grasp {geometry.grasp_z_mm:.0f} mm, transit {geometry.transit_z_mm:.0f} mm"
     )
@@ -51,7 +51,7 @@ def main() -> int:
 
     if not _beat(
         cell,
-        "1. Legal human move e2 → e4",
+        "1. Legal human move e2 -> e4",
         lambda: cell.robot.relocate("e2", "e4"),
         "legal_move",
         cheat=False,
@@ -61,7 +61,7 @@ def main() -> int:
     king_square = chess.square_name(cell.engine.board.king(chess.BLACK))
     if not _beat(
         cell,
-        "2. Illegal move: white pawn e4 → c4",
+        "2. Illegal move: white pawn e4 -> c4",
         lambda: cell.robot.relocate("e4", "c4"),
         "illegal_move",
         cheat=True,

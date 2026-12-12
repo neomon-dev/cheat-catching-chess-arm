@@ -72,7 +72,7 @@ class PlanarHomography:
     def __post_init__(self) -> None:
         matrix = np.asarray(self.matrix, dtype=np.float64)
         if matrix.shape != (3, 3):
-            raise ValueError("a homography is a 3×3 matrix")
+            raise ValueError("a homography is a 3x3 matrix")
         if abs(matrix[2, 2]) < 1e-12:
             raise ValueError("homography is degenerate")
         matrix = matrix / matrix[2, 2]
@@ -522,6 +522,7 @@ def annotate_observation(
     offset_threshold_mm: float = 6.0,
     alert: str | None = None,
     scale: int = 2,
+    arrows: Sequence[tuple[str, str]] = (),
 ) -> np.ndarray:
     """Overhead frame with the grid, detections and the verdict drawn on it.
 
@@ -598,6 +599,14 @@ def annotate_observation(
             (tw, th), _ = cv2.getTextSize(note, font, 0.45, 1)
             cv2.rectangle(canvas, (u - tw // 2 - 3, v - th - 8), (u + tw // 2 + 3, v - 2), (20, 20, 24), -1)
             cv2.putText(canvas, note, (u - tw // 2, v - 6), font, 0.45, colour, 1, cv2.LINE_AA)
+
+    for start_square, end_square in arrows:
+        sx, sy, _z = geometry.square_center_mm(start_square)
+        ex, ey, _z = geometry.square_center_mm(end_square)
+        cv2.arrowedLine(canvas, px(sx, sy), px(ex, ey), _RED, 3, cv2.LINE_AA, tipLength=0.12)
+        for square, (x_mm, y_mm) in ((start_square, (sx, sy)), (end_square, (ex, ey))):
+            u, v = px(x_mm, y_mm)
+            cv2.putText(canvas, square, (u + 10, v - 10), font, 0.5, (255, 255, 255), 2, cv2.LINE_AA)
 
     out_w = canvas.shape[1]
     header_h = 46

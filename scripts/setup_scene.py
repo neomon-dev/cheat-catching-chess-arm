@@ -1,32 +1,38 @@
 #!/usr/bin/env python3
-"""Recreate the chess-arm MuJoCo scene in the caller's Cyberwave account.
+"""Spawn the chess scene (GLB board and pieces) inside the environment in config/scene_config.json.
 
-Reads ``CYBERWAVE_API_KEY`` from the environment. Does not take a workspace
-id on ``Cyberwave()`` — that argument made the SO-101 catalog asset fail
-to resolve. The project and environment are created (or reused by name)
-in whatever workspace the token already belongs to.
+Board: three fixed single-colour GLB twins (frame, light squares, dark
+squares), top surface z = 0.004 m. Pieces: custom King / Rook / Pawn GLBs
+with an 18 mm grip band, spawned at z = 0.0043 m.
 
-Prints the new twin ids as JSON on stdout. It does not write
-``config/scene_config.json``, which records one specific live scene.
+Reads ``CYBERWAVE_API_KEY``. The custom assets must already be uploaded
+(``python scripts/upload_assets.py``). Without ``--replace`` the script
+refuses to run when the environment already holds this board, so it
+does not pile up duplicate boards. It prints the new twin ids and writes
+them to ``artifacts/scene_ids.json``; it never edits
+``config/scene_config.json``.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import sys
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from cw_common import ARTIFACTS_DIR, client, load_scene
 
-from chess_arm.robot import open_cyberwave_client
-
-PROJECT_NAME = "Cheat-Catching Chess Arm"
-ENV_NAME = "Cheat-Catching Chess Arm"
-START_FEN = "4k2r/4p3/8/8/8/8/4P3/4K2R w - - 0 1"
-PAN_M = (0.0208, -0.0231)
-PITCH_M = 0.025
-NEAR_M = 0.08
+S = 0.025
+PAN = (0.0208, -0.0231)
+NEAR = 0.08
+BOARD_C = (0.0208, -0.2031)
+BOARD_TOP = 0.004
+PIECE_Z = BOARD_TOP + 0.0003
+IVORY = [0.95, 0.94, 0.90, 1.0]
+OBS = [0.14, 0.15, 0.18, 1.0]
+BOARD_PARTS = {
+    "board_frame": [0.10, 0.07, 0.05, 1.0],
+    "board_light": [0.92, 0.88, 0.78, 1.0],
+    "board_dark": [0.24, 0.18, 0.14, 1.0],
+}
 PIECES = {
     "e1": "white_king",
     "h1": "white_rook",
@@ -35,113 +41,91 @@ PIECES = {
     "h8": "black_rook",
     "e7": "black_pawn",
 }
+HEIGHT = {"king": 0.042, "rook": 0.034, "pawn": 0.0283}
 
 
-def square_metres(square: str) -> tuple[float, float]:
-    file_index = "abcdefgh".index(square[0])
-    rank_index = int(square[1]) - 1
-    x_m = PAN_M[0] + (file_index - 3.5) * PITCH_M
-    y_m = PAN_M[1] - (NEAR_M + (rank_index + 0.5) * PITCH_M)
-    return x_m, y_m
+def square(name: str) -> tuple[float, float]:
+    f = "abcdefgh".index(name[0])
+    r = int(name[1]) - 1
+    return (PAN[0] + (f - 3.5) * S, PAN[1] - (NEAR + (r + 0.5) * S))
 
 
-def _by_name(items, name: str):
-    for item in items:
-        if getattr(item, "name", None) == name:
-            return item
-    return None
+def patch_piece(cw, twin_id: str, color, kind: str = "pawn") -> None:
+    h = HEIGHT[kind]
+    m = 0.022
+    r = 0.0095
+    ixx = m * (3 * r * r + h * h) / 12
+    izz = m * r * r / 2
+    patch = cw.twins.patch_universal_schema
+    patch(twin_id, "/links/0/mass", m, "replace")
+    patch(twin_id, "/links/0/inertia", {"ixx": ixx, "ixy": 0.0, "ixz": 0.0, "iyy": ixx, "iyz": 0.0, "izz": izz}, "replace")
+    patch(twin_id, "/links/0/center_of_mass", {"x": 0.0, "y": 0.0, "z": h * 0.4}, "replace")
+    patch(twin_id, "/links/0/visuals/0/material/color", color, "replace")
+    for key, value in (("mu_static", 1.2), ("mu_dynamic", 1.0)):
+        try:
+            patch(twin_id, f"/links/0/collisions/0/{key}", value, "add")
+        except Exception:
+            patch(twin_id, f"/links/0/collisions/0/{key}", value, "replace")
 
 
-def main() -> int:
-    if not os.environ.get("CYBERWAVE_API_KEY"):
-        print("Set CYBERWAVE_API_KEY before creating the scene.", file=sys.stderr)
-        return 1
-    client = open_cyberwave_client()
-    workspaces = list(client.workspaces.list())
-    if not workspaces:
-        print("This token has no workspace to create a project in.", file=sys.stderr)
-        return 1
-    workspace_id = str(workspaces[0].uuid)
+def main(argv: list[str]) -> int:
+    cfg = load_scene()
+    env_id = cfg["environment_id"]
+    cw = client()
+    cw.config.environment_id = env_id
+    workspace_slug = cfg.get("workspace_name", "").lower().replace("'", "").replace(" ", "-")
 
-    project = _by_name(client.projects.list(), PROJECT_NAME)
-    if project is None:
-        project = client.projects.create(
-            name=PROJECT_NAME,
-            workspace_id=workspace_id,
-            description="SO-101 chess arm that catches cheating on a 200 mm board.",
+    def registry(name: str) -> str:
+        return cfg.get("custom_assets", {}).get(name) or f"{workspace_slug}/chess_{name}"
+
+    if cfg.get("scene_version") == 2 and "--replace" not in argv:
+        print(
+            "config/scene_config.json already describes this scene. "
+            "Pass --replace only if you deleted the old board and piece twins first.",
+            file=sys.stderr,
         )
-    project_id = str(project.uuid)
-    environment = _by_name(client.environments.list(project_id=project_id), ENV_NAME)
-    if environment is None:
-        environment = client.environments.create(
-            name=ENV_NAME,
-            project_id=project_id,
-            description="8x8 board (25 mm squares), SO-101, overhead camera, cylinder pieces.",
+        return 1
+
+    out = {"board_twin_ids": {}, "piece_twin_ids": {}}
+    for part, color in BOARD_PARTS.items():
+        twin = cw.twin(
+            registry(part),
+            environment_id=env_id,
+            name=part.replace("_", " ").title(),
+            position_x=BOARD_C[0],
+            position_y=BOARD_C[1],
+            position_z=0.0,
+            fixed_base=True,
+            supported_simulation_backends=["playground", "mujoco"],
         )
-    environment_id = str(environment.uuid)
+        cw.twins.patch_universal_schema(str(twin.uuid), "/links/0/visuals/0/material/color", color, "replace")
+        out["board_twin_ids"][part] = str(twin.uuid)
+        print(part, twin.uuid)
 
-    arm = client.twin(
-        "the-robot-studio/so101",
-        environment_id=environment_id,
-        name="SO-101 Chess Arm",
-        position_x=0.0,
-        position_y=0.0,
-        position_z=0.0,
-        fixed_base=True,
-    )
-    centre_x, centre_y = PAN_M[0], PAN_M[1] - (NEAR_M + 4 * PITCH_M)
-    camera = client.twin(
-        "cyberwave/standard-cam",
-        environment_id=environment_id,
-        name="Overhead Camera",
-        position_x=centre_x,
-        position_y=centre_y,
-        position_z=0.42,
-        fixed_base=True,
-    )
-    camera.edit_rotation(roll=0, pitch=90, yaw=0)
-
-    piece_ids = {}
-    for square, piece_name in PIECES.items():
-        x_m, y_m = square_metres(square)
-        twin = client.twin(
-            "cyberwave/cylinder",
-            environment_id=environment_id,
-            name=f"{piece_name}_{square}",
-            position_x=x_m,
-            position_y=y_m,
-            position_z=0.002,
-            scale_x=0.009,
-            scale_y=0.009,
-            scale_z=0.015,
+    for sq, name in PIECES.items():
+        x, y = square(sq)
+        twin = cw.twin(
+            registry(name),
+            environment_id=env_id,
+            name=f"{name}_{sq}",
+            position_x=x,
+            position_y=y,
+            position_z=PIECE_Z,
             fixed_base=False,
             supported_simulation_backends=["playground", "mujoco"],
         )
-        piece_ids[square] = {"twin_id": str(twin.uuid), "piece": piece_name}
+        try:
+            patch_piece(cw, str(twin.uuid), IVORY if name.startswith("white") else OBS, name.split("_")[1])
+        except Exception as exc:  # physics still works with defaults; report and continue
+            print("patch err", name, str(exc)[:150])
+        out["piece_twin_ids"][sq] = {"twin_id": str(twin.uuid), "piece": name}
+        print(name, twin.uuid)
 
-    summary = {
-        "workspace_id": workspace_id,
-        "project_id": project_id,
-        "environment_id": environment_id,
-        "arm_twin_id": str(arm.uuid),
-        "camera_twin_id": str(camera.uuid),
-        "piece_twin_ids": piece_ids,
-        "fen": START_FEN,
-        "board": {
-            "square_pitch_mm": 25,
-            "board_size_mm": 200,
-            "near_edge_from_pan_axis_mm": 80,
-            "pan_axis_xy_m": list(PAN_M),
-            "a1_center_m": list(square_metres("a1")),
-            "h8_center_m": list(square_metres("h8")),
-            "board_center_m": [centre_x, centre_y],
-            "axes": "arm forward = world -y; files a->h increase toward +x",
-        },
-        "camera_pose_m": [centre_x, centre_y, 0.42],
-    }
-    print(json.dumps(summary, indent=1))
+    ARTIFACTS_DIR.mkdir(exist_ok=True)
+    (ARTIFACTS_DIR / "scene_ids.json").write_text(json.dumps(out, indent=1))
+    print(json.dumps(out, indent=1))
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

@@ -37,6 +37,7 @@ from chess_arm.sabotage import (
     LEGAL_MOVE,
     NO_CHANGE,
     STOLEN_PIECE,
+    SWAPPED_PIECES,
     Verdict,
     classify,
 )
@@ -59,7 +60,7 @@ class TurnResult:
 
 @dataclass
 class OfflineCell:
-    """The Phase 1 stack: engine, mock arm, camera, planner, controller."""
+    """The offline stack: engine, mock arm, camera, planner, controller."""
 
     geometry: BoardGeometry
     limits: JointLimits
@@ -141,6 +142,8 @@ class ClosedLoopController:
             ok, retries = self._recover(verdict, trace, alert_types)
         elif verdict.kind == EXTRA_PIECE:
             ok, retries = self._remove_extra(verdict, observation, trace, alert_types)
+        elif verdict.kind == SWAPPED_PIECES:
+            ok, retries = self._unswap(verdict, observation, trace, alert_types)
         elif verdict.kind == NO_CHANGE:
             ok = True
         else:
@@ -253,6 +256,72 @@ class ClosedLoopController:
         )
         self.metrics.record_recovery(ok)
         return ok, retries
+
+    def _unswap(
+        self,
+        verdict: Verdict,
+        observation: BoardObservation,
+        trace: list[str],
+        alert_types: list[str],
+    ) -> tuple[bool, int]:
+        """Undo a swap of two pieces through a free square: A -> buffer, B -> A, buffer -> B."""
+        first = verdict.source_square
+        second = verdict.offending_square
+        if first is None or second is None:
+            trace.append("swap had no squares to restore")
+            return False, 0
+        buffer = self._buffer_square((first, second), observation)
+        if buffer is None:
+            trace.append("no free reachable square to park a piece while un-swapping")
+            self.metrics.record_recovery(False)
+            return False, 0
+
+        def pick(square: str) -> tuple[float, float, float]:
+            dx, dy = observation.offset_mm(square)
+            cx, cy, _z = self.geometry.square_center_mm(square)
+            return (cx + dx, cy + dy, self.geometry.grasp_z_mm)
+
+        transfers = [
+            (pick(first), self.geometry.grasp_mm(buffer), f"park {first} on {buffer}"),
+            (pick(second), self.geometry.grasp_mm(first), f"restore {second} to {first}"),
+            (self.geometry.grasp_mm(buffer), self.geometry.grasp_mm(second), f"restore {buffer} to {second}"),
+        ]
+        trace.append(f"un-swapping {first} <-> {second} through {buffer}")
+        try:
+            trajectory = self.planner.plan_sequence(transfers)
+        except (UnreachableError, JointLimitError) as exc:
+            trace.append(f"un-swap plan failed: {exc}")
+            self.metrics.record_recovery(False)
+            return False, 0
+        ok, retries = self._execute_verified(
+            trajectory,
+            self.engine.board.copy(),
+            [first, second],
+            trace,
+            alert_types,
+            what="un-swap",
+        )
+        self.metrics.record_recovery(ok)
+        return ok, retries
+
+    def _buffer_square(
+        self, squares: tuple[str, str], observation: BoardObservation
+    ) -> str | None:
+        """The free, reachable board square closest to both squares."""
+        occupied = observation.occupancy_map()
+        engine_squares = {chess.square_name(sq) for sq in self.engine.board.piece_map()}
+        points = [self.geometry.square_center_mm(sq) for sq in squares]
+        best: tuple[float, str] | None = None
+        for square in occupied:
+            if occupied[square] != "empty" or square in engine_squares:
+                continue
+            if not self.planner.square_is_reachable(square):
+                continue
+            x, y, _z = self.geometry.square_center_mm(square)
+            cost = sum(((x - px) ** 2 + (y - py) ** 2) ** 0.5 for px, py, _pz in points)
+            if best is None or cost < best[0]:
+                best = (cost, square)
+        return best[1] if best else None
 
     def _remove_extra(
         self,

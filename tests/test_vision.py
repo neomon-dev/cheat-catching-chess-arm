@@ -127,8 +127,8 @@ def test_starting_position_colors_match_python_chess():
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "fixtures" / "mujoco_overhead_start.png"
-# The real MuJoCo frame in the fixture was captured from the v3 six-piece start
-# position; the live scene now starts from the 12-piece showcase (scene start_fen),
+# The real MuJoCo frame in the fixture was captured from the six-piece start
+# position; the live scene starts from scene start_fen,
 # so the fixture's own position is pinned here.
 FIXTURE_FEN = "4k2r/4p3/8/8/8/8/4P3/4K2R w - - 0 1"
 

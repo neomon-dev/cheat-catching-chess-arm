@@ -9,6 +9,12 @@ close, one overhead frame, then stop the simulation.
 camera and arm. Human sabotage is applied by moving the chess piece
 twins; the arm's own motion is joint commands.
 
+``--interactive`` takes commands (and one-word cheats: illegal, phantom,
+theft, swap) and prints an ASCII board after every turn. ``--watch``
+polls the overhead camera and reacts on its own whenever the board
+settles into a new state, for pieces moved in the Cyberwave viewer.
+Ctrl+C stops watching after the current step.
+
 Both modes read ``CYBERWAVE_API_KEY`` from the environment and the twin
 ids from ``config/scene_config.json``. ``Cyberwave()`` is built without a
 workspace id. Joint commands go out through the SDK's MQTT client, which
@@ -22,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -29,6 +36,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PIECE_SETTLE_S = 1.5
 FRAMES_DIR = ROOT / "artifacts" / "live_frames"
+DEFAULT_OVERLAY = ROOT / "artifacts" / "live_vision_overlay.png"
+OFF_BOARD_SPOT_MM = (300.0, -40.0)
 # Piece heights (m) from make_assets.py, for carrying a piece just under the jaws.
 PIECE_HEIGHT_M = {"king": 0.042, "queen": 0.040, "rook": 0.034, "bishop": 0.036, "knight": 0.034, "pawn": 0.0283}
 KIND_NAME = {"k": "king", "q": "queen", "r": "rook", "b": "bishop", "n": "knight", "p": "pawn"}
@@ -39,6 +48,10 @@ import chess
 from chess_arm.board import geometry_from_scene, piece_base_z_m
 from chess_arm.controller import ClosedLoopController
 from chess_arm.engine import ChessEngine
+from chess_arm.hud import format_hud, render_overlay, to_ascii, write_overlay
+from chess_arm.presets import PRESET_NAMES, PresetError, choose_preset
+from chess_arm.sabotage import color_map
+from chess_arm.watch import BoardWatcher, StopFlag, sync_tracked_positions
 from chess_arm.kinematics import E4_HOVER_60_MM_DEG, PARKED_POSE_DEG, solve_ik
 from chess_arm.metrics import TrialMetrics
 from chess_arm.planner import GRIPPER_OPEN_DEG, GRIPPER_SHUT_DEG, Planner, TrayState
@@ -89,11 +102,11 @@ def check_motion(backend: CyberwaveRobotBackend, scene: dict) -> int:
             for joint, angle in pose.items()
         }
         worst = max(abs(value) for value in drift.values())
-        print(f"  encoder worst drift {worst:.2f}°")
+        print(f"  encoder worst drift {worst:.2f} deg")
     frame = backend.capture_frame()
     print(f"overhead frame {tuple(frame.shape)}")
     if tuple(frame.shape) != (360, 640, 3):
-        print("  expected a 640×360 MuJoCo frame (height, width, 3); got the shape above")
+        print("  expected a 640x360 MuJoCo frame (height, width, 3); got the shape above")
     return 0
 
 
@@ -214,15 +227,17 @@ def run_demo_sequence(controller: ClosedLoopController, assist: SimGraspAssist, 
 
     x_mm, y_mm, _z = geometry.square_center_mm("e4")
     human_move("e2", x_mm, y_mm)
+    before = engine.board.copy()
     results["legal"] = controller.settle_human_turn()
-    _print_turn("legal e2e4", results["legal"], controller)
+    report_turn("legal e2e4", before, results["legal"], controller, DEFAULT_OVERLAY)
     if not results["legal"].ok:
         return results
 
     x_mm, y_mm, _z = geometry.square_center_mm("c4")
     human_move("e4", x_mm, y_mm)
+    before = engine.board.copy()
     results["illegal"] = controller.settle_human_turn()
-    _print_turn("illegal e4c4", results["illegal"], controller)
+    report_turn("illegal e4c4", before, results["illegal"], controller, DEFAULT_OVERLAY)
 
     king = chess.square_name(engine.board.king(chess.BLACK))
     kx, ky, _z = geometry.square_center_mm(king)
@@ -230,8 +245,9 @@ def run_demo_sequence(controller: ClosedLoopController, assist: SimGraspAssist, 
     # sideways makes the tall king's cross spill into f8 or d8; this way it stays on
     # e8 and reads 6.7 mm off centre (threshold 6 mm).
     human_move(king, kx, ky - 12.0)
+    before = engine.board.copy()
     results["displaced"] = controller.settle_human_turn()
-    _print_turn(f"displaced king ({king})", results["displaced"], controller)
+    report_turn(f"displaced king ({king})", before, results["displaced"], controller, DEFAULT_OVERLAY)
 
     white_pawns = [
         chess.square_name(sq)
@@ -242,8 +258,9 @@ def run_demo_sequence(controller: ClosedLoopController, assist: SimGraspAssist, 
     pawn = "e4" if "e4" in white_pawns else white_pawns[0]
     # The thief sets the pawn down on the table beyond the h-file, out of the overhead view.
     human_move(pawn, 300.0, -40.0)
+    before = engine.board.copy()
     results["stolen"] = controller.settle_human_turn()
-    _print_turn(f"stolen pawn ({pawn})", results["stolen"], controller)
+    report_turn(f"stolen pawn ({pawn})", before, results["stolen"], controller, DEFAULT_OVERLAY)
     return results
 
 
@@ -277,32 +294,173 @@ def live_demo(backend: CyberwaveRobotBackend, scene: dict) -> int:
     return 0 if all(key in results and results[key].ok for key in keys) else 1
 
 
-def live_interactive(backend: CyberwaveRobotBackend, scene: dict) -> int:
+def twin_colors(scene: dict) -> dict[str, str]:
+    """Twin id -> "white" / "black" for every movable piece twin."""
+    colors = {info["twin_id"]: info["piece"].split("_")[0] for info in scene["piece_twin_ids"].values()}
+    for info in scene.get("spare_twin_ids", {}).values():
+        colors[info["twin_id"]] = info["color"]
+    return colors
+
+
+def sync_from_camera(assist: SimGraspAssist, controller: ClosedLoopController, scene: dict, geometry, observation) -> None:
+    """Re-book piece twins a person moved in the Cyberwave viewer, so the arm grasps the right one."""
+    spares = {info["twin_id"]: info for info in scene.get("spare_twin_ids", {}).values()}
+    was_off = {t for t in spares if not assist.on_board(*assist.positions.get(t, (1e9, 1e9)))}
+    notes = sync_tracked_positions(
+        assist.positions,
+        twin_colors(scene),
+        geometry,
+        observation,
+        on_board=assist.on_board,
+        off_board_spot=OFF_BOARD_SPOT_MM,
+    )
+    for twin_id in was_off:
+        if assist.on_board(*assist.positions[twin_id]):
+            info = spares[twin_id]
+            controller.trays.take_spare(info["color"], info["kind"])
+    for note in notes:
+        print(f"  {note}")
+
+
+def verify_start(controller: ClosedLoopController, engine: ChessEngine, scene: dict) -> bool:
+    start = controller.observe().occupancy_map()
+    expected = color_map(engine.board)
+    wrong = {sq: (start[sq], expected.get(sq, "empty")) for sq in start if start[sq] != expected.get(sq, "empty")}
+    if wrong:
+        print(f"start position does not match {scene.get('start_fen')}: {wrong} (seen, expected)")
+        return False
+    print("start position verified from the camera")
+    return True
+
+
+def perform_preset(name: str, assist: SimGraspAssist, controller: ClosedLoopController, scene: dict, geometry) -> str:
+    """Carry out one of the one-word cheats on the MuJoCo piece twins. Returns a label."""
+    spare_colors = tuple(
+        info["color"]
+        for info in scene.get("spare_twin_ids", {}).values()
+        if not assist.on_board(*assist.positions.get(info["twin_id"], (info["x_mm"], info["y_mm"])))
+    )
+    preset = choose_preset(name, controller.engine.board, controller.planner.square_is_reachable, spare_colors)
+    print(f"cheat '{name}': {preset.description}")
+
+    def twin_on(square: str) -> str:
+        x_mm, y_mm, _z = geometry.square_center_mm(square)
+        twin_id = assist.nearest(x_mm, y_mm)
+        if twin_id is None:
+            raise ValueError(f"no piece twin tracked on {square}")
+        return twin_id
+
+    if preset.action == "move":
+        src, dst = preset.squares
+        x_mm, y_mm, _z = geometry.square_center_mm(dst)
+        assist.move(twin_on(src), x_mm, y_mm)
+    elif preset.action == "add":
+        add_spare_to_square(assist, controller.trays, scene, geometry, preset.squares[0])
+    elif preset.action == "remove":
+        assist.move(twin_on(preset.squares[0]), *OFF_BOARD_SPOT_MM)
+    elif preset.action == "swap":
+        first, second = preset.squares
+        a_twin, b_twin = twin_on(first), twin_on(second)
+        ax, ay, _z = geometry.square_center_mm(first)
+        bx, by, _z = geometry.square_center_mm(second)
+        settle, assist.settle_s = assist.settle_s, 0.0
+        try:
+            # Through the parking bay so the two twins never overlap in MuJoCo.
+            assist.move(a_twin, *assist.hold_bay_mm)
+            assist.move(b_twin, ax, ay)
+            assist.move(a_twin, bx, by)
+        finally:
+            assist.settle_s = settle
+        time.sleep(PIECE_SETTLE_S)
+    return f"{name}: {preset.description}"
+
+
+def run_watch(
+    controller: ClosedLoopController,
+    assist: SimGraspAssist,
+    scene: dict,
+    geometry,
+    *,
+    poll_interval_s: float,
+    stable_reads: int,
+    overlay_path: Path,
+) -> int:
+    """Poll the overhead camera until Ctrl+C and settle every stable board change."""
+    flag = StopFlag()
+    previous = signal.getsignal(signal.SIGINT)
+
+    def on_sigint(_signum, _frame) -> None:
+        if flag.requested:
+            raise KeyboardInterrupt
+        flag.requested = True
+        print("\nCtrl+C: stopping watch after the current step (Ctrl+C again to abort it)")
+
+    def handle(observation):
+        print("\nboard change seen and stable; refereeing")
+        sync_from_camera(assist, controller, scene, geometry, observation)
+        before = controller.engine.board.copy()
+        result = controller.settle_human_turn()
+        report_turn("watch: board change", before, result, controller, overlay_path)
+        return result
+
+    watcher = BoardWatcher(
+        controller.observe,
+        lambda: color_map(controller.engine.board),
+        handle,
+        poll_interval_s=poll_interval_s,
+        stable_reads=stable_reads,
+        offset_threshold_mm=controller.offset_threshold_mm,
+        should_stop=flag,
+    )
+    print(
+        f"watching the board (camera every {poll_interval_s:.1f}s, {stable_reads} matching reads "
+        "before acting). Move, add or remove pieces in the Cyberwave viewer. Ctrl+C to stop."
+    )
+    signal.signal(signal.SIGINT, on_sigint)
+    try:
+        stats = watcher.run()
+    except KeyboardInterrupt:
+        stats = watcher.stats
+        print("watch aborted")
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    print(f"watch stopped: {stats.polls} camera reads, {stats.handled} changes handled")
+    return 0
+
+
+HELP = """commands:
+  <Enter>            you moved pieces in the Cyberwave viewer: referee the board now
+  move <from> <to>   move a piece, e.g. move e2 e4 (legal) or move e4 c4 (illegal)
+  nudge <sq>         push a piece off its square centre, e.g. nudge e8
+  remove <sq>        take a piece off the board, e.g. remove e4
+  add <sq>           sneak the spare pawn onto an empty square, e.g. add d4
+  watch              keep watching the camera and react on its own (Ctrl+C returns here)
+  board              print the current board
+  reset              put every piece back on its start square
+  help               this list
+  quit               stop (MuJoCo is stopped on exit)
+one-word cheats (squares picked from the current position):
+  illegal            a pawn of the side to move jumps sideways or diagonally
+  phantom            the spare pawn appears on an empty centre square
+  theft              a piece vanishes; the arm brings the spare (or halts if none)
+  swap               a white and a black piece trade squares"""
+
+
+def live_interactive(
+    backend: CyberwaveRobotBackend,
+    scene: dict,
+    *,
+    poll_interval_s: float = 1.5,
+    stable_reads: int = 2,
+    overlay_path: Path = DEFAULT_OVERLAY,
+) -> int:
     geometry, assist, engine, metrics, controller = _setup_live_session(backend, scene)
     print("interactive live mode, MQTT on port 8883, simulation will be stopped on exit")
     reset_scene_pieces(assist, scene, geometry)
-    start = controller.observe().occupancy_map()
-    expected = {
-        chess.square_name(sq): "white" if piece.color else "black"
-        for sq, piece in engine.board.piece_map().items()
-    }
-    wrong = {
-        sq: (start[sq], expected.get(sq, "empty"))
-        for sq in start
-        if start[sq] != expected.get(sq, "empty")
-    }
-    if wrong:
-        print(f"start position does not match {scene.get('start_fen')}: {wrong} (seen, expected)")
+    if not verify_start(controller, engine, scene):
         return 1
-    print("start position verified from the camera")
-    print(
-        "Drag or cheat a piece in Cyberwave and press Enter, or type:\n"
-        "  move <from> <to>  (e.g. move e2 e4, move e4 c4)\n"
-        "  nudge <sq>        (e.g. nudge e8)\n"
-        "  remove <sq>       (e.g. remove e4)\n"
-        "  add <sq>          (sneak the spare pawn onto an empty square, e.g. add d4)\n"
-        "  reset | quit"
-    )
+    print(HELP)
+    print(format_hud(engine.board, engine.board, None, None, label="start position"))
 
     def twin_on(square: str) -> str:
         x_mm, y_mm, _z = geometry.square_center_mm(square)
@@ -319,44 +477,105 @@ def live_interactive(backend: CyberwaveRobotBackend, scene: dict) -> int:
             print()
             break
         parts = raw.lower().split()
-        if parts and parts[0] in ("q", "quit", "exit"):
+        command = parts[0] if parts else ""
+        if command in ("q", "quit", "exit"):
             break
-        if parts and parts[0] == "reset":
+        if command in ("help", "h", "?"):
+            print(HELP)
+            continue
+        if command == "board":
+            print(format_hud(engine.board, engine.board, None, None, label="current position"))
+            continue
+        if command == "reset":
             reset_scene_pieces(assist, scene, geometry)
             controller.trays.reset()  # spare back in its slot, graveyard empty
             engine.board.set_fen(scene.get("start_fen") or chess.STARTING_FEN)
             print("board reset to start position")
+            print(format_hud(engine.board, engine.board, None, None, label="start position"))
             continue
+        if command == "watch":
+            run_watch(
+                controller, assist, scene, geometry,
+                poll_interval_s=poll_interval_s, stable_reads=stable_reads, overlay_path=overlay_path,
+            )
+            continue
+        observed_first = None
         try:
-            if parts and parts[0] == "move" and len(parts) == 3:
+            if command in PRESET_NAMES and len(parts) == 1:
+                label = perform_preset(command, assist, controller, scene, geometry)
+            elif command == "move" and len(parts) == 3:
                 x_mm, y_mm, _z = geometry.square_center_mm(parts[2])
                 assist.move(twin_on(parts[1]), x_mm, y_mm)
                 label = f"move {parts[1]} -> {parts[2]}"
-            elif parts and parts[0] == "nudge" and len(parts) == 2:
+            elif command == "nudge" and len(parts) == 2:
                 kx, ky, _z = geometry.square_center_mm(parts[1])
                 assist.move(twin_on(parts[1]), kx, ky - 12.0)
                 label = f"nudge {parts[1]}"
-            elif parts and parts[0] == "remove" and len(parts) == 2:
-                assist.move(twin_on(parts[1]), 300.0, -40.0)
+            elif command == "remove" and len(parts) == 2:
+                assist.move(twin_on(parts[1]), *OFF_BOARD_SPOT_MM)
                 label = f"remove {parts[1]}"
-            elif parts and parts[0] == "add" and len(parts) == 2:
+            elif command == "add" and len(parts) == 2:
                 add_spare_to_square(assist, controller.trays, scene, geometry, parts[1])
                 label = f"add {parts[1]}"
             elif not parts:
                 turn += 1
-                label = f"browser turn {turn}"
+                label = f"viewer turn {turn}"
+                observed_first = controller.observe()
+                sync_from_camera(assist, controller, scene, geometry, observed_first)
             else:
-                print("unrecognized command; press Enter after moving in Cyberwave, or use move/nudge/remove/add/reset/quit")
+                print("unrecognized command; type help for the list")
                 continue
         except (ValueError, KeyError) as exc:
             print(f"error: {exc}")
             continue
 
+        before = engine.board.copy()
         result = controller.settle_human_turn()
-        _print_turn(label, result, controller)
+        report_turn(label, before, result, controller, overlay_path)
 
     print(metrics.to_markdown())
     return 0
+
+
+def live_watch(
+    backend: CyberwaveRobotBackend, scene: dict, *, poll_interval_s: float, stable_reads: int, overlay_path: Path
+) -> int:
+    geometry, assist, engine, metrics, controller = _setup_live_session(backend, scene)
+    print("watch mode, MQTT on port 8883, simulation will be stopped on exit")
+    reset_scene_pieces(assist, scene, geometry)
+    if not verify_start(controller, engine, scene):
+        return 1
+    print(format_hud(engine.board, engine.board, None, None, label="start position"))
+    run_watch(
+        controller, assist, scene, geometry,
+        poll_interval_s=poll_interval_s, stable_reads=stable_reads, overlay_path=overlay_path,
+    )
+    print(metrics.to_markdown())
+    return 0
+
+
+def report_turn(title: str, before: chess.Board, result, controller: ClosedLoopController, overlay_path: Path | None) -> None:
+    """Trace, ASCII HUD, numbered annotated frames and the live overlay for one turn."""
+    _print_turn(title, result, controller)
+    print(format_hud(before, controller.engine.board, controller.turn_observation, controller.turn_verdict, result, label=title))
+    if overlay_path is None or controller.turn_frame is None or controller.turn_observation is None:
+        return
+    try:
+        image = render_overlay(
+            controller.turn_frame,
+            controller.homography,
+            controller.geometry,
+            controller.turn_observation,
+            before,
+            controller.turn_verdict,
+            title,
+            [result.trace[-1]] if result.trace else [],
+            offset_threshold_mm=controller.offset_threshold_mm,
+        )
+        path = write_overlay(overlay_path, image)
+        print(f"  vision overlay: {path}")
+    except Exception as exc:  # an overlay must never break a live run
+        print(f"  (vision overlay not saved: {exc})")
 
 
 _saved_turns = {"count": 0}
@@ -412,7 +631,7 @@ def save_turn_frame(controller: ClosedLoopController, title: str, result) -> Pat
 def _print_turn(title: str, result, controller: ClosedLoopController | None = None) -> None:
     print(title)
     for line in result.trace:
-        print(f"  {line}")
+        print(f"  {to_ascii(line)}")
     if controller is not None:
         try:
             path = save_turn_frame(controller, title, result)
@@ -428,10 +647,16 @@ def main() -> int:
     parser.add_argument("--check-motion", action="store_true", help="Park, move, read encoders, grab one frame, stop.")
     parser.add_argument("--demo", action="store_true", help="Closed-loop chess and sabotage recovery in MuJoCo.")
     parser.add_argument("--interactive", action="store_true", help="Move or cheat pieces yourself and watch the arm respond.")
+    parser.add_argument("--watch", action="store_true", help="Poll the camera and react to pieces moved in the Cyberwave viewer.")
+    parser.add_argument("--poll-interval", type=float, default=1.5, help="Seconds between camera reads in watch mode (default 1.5).")
+    parser.add_argument("--stable-reads", type=int, default=2, help="Matching reads before a change counts (default 2).")
+    parser.add_argument("--overlay-path", type=Path, default=DEFAULT_OVERLAY, help="Annotated overhead PNG updated after each detection.")
     args = parser.parse_args()
-    modes = sum(bool(flag) for flag in (args.check_motion, args.demo, args.interactive))
+    modes = sum(bool(flag) for flag in (args.check_motion, args.demo, args.interactive, args.watch))
     if modes != 1:
-        parser.error("choose one of --check-motion, --demo, or --interactive")
+        parser.error("choose one of --check-motion, --demo, --interactive or --watch")
+    if args.poll_interval <= 0 or args.stable_reads < 1:
+        parser.error("--poll-interval must be positive and --stable-reads at least 1")
     _require_key()
     scene = _load_scene()
     backend = CyberwaveRobotBackend(
@@ -446,8 +671,15 @@ def main() -> int:
         backend.connect()
         if args.check_motion:
             return check_motion(backend, scene)
+        watch_options = {
+            "poll_interval_s": args.poll_interval,
+            "stable_reads": args.stable_reads,
+            "overlay_path": args.overlay_path,
+        }
         if args.interactive:
-            return live_interactive(backend, scene)
+            return live_interactive(backend, scene, **watch_options)
+        if args.watch:
+            return live_watch(backend, scene, **watch_options)
         return live_demo(backend, scene)
     finally:
         backend.close()

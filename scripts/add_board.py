@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 
 from cw_common import ARTIFACTS_DIR, client, load_scene
-from setup_scene_v2 import BOARD_C, BOARD_PARTS
+from setup_scene import BOARD_C, BOARD_PARTS
 
 
 def main() -> int:

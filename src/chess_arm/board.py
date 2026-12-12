@@ -207,7 +207,7 @@ class BoardGeometry:
         ``north`` is past the h-file (``+x``), the capture graveyard.
         ``south`` is past the a-file (``-x``), the spare tray.
         A scene that lists ``graveyard_slots_mm`` / ``spare_slots_mm`` (the
-        v5 layout, where the arm stands left of the board and the +x tray is
+        current layout, where the arm stands left of the board and the +x tray is
         out of reach) overrides these default grids.
         Both sit beside the board rather than beyond rank 8, where the
         arm is reaching away from its pan axis. Slots clear a 9 mm piece

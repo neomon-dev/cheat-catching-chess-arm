@@ -1,42 +1,37 @@
 # Cheat-Catching Robot Chess Arm
 
-An SO-101 robot arm that plays chess against you in Cyberwave's MuJoCo sim and calls you out when you cheat. An overhead camera reads the board after every move. If the position is a legal chess move, the engine replies and the arm plays it. If a piece was moved illegally, knocked off its square, or stolen, the arm raises an alert and puts things back.
+An SO-101 arm that plays chess against you in Cyberwave's MuJoCo simulation and catches you when you cheat. An overhead camera reads the board, python-chess decides whether what changed is a legal move, and the arm either plays its reply or puts the board back the way it was.
 
-![Hero view of the table: two players, the SO-101 arm between them, camera on a boom](images/hero.png)
+![The table: two players, the SO-101 arm on the green mat, the overhead camera on its boom](images/hero.png)
 
-<p align="center">
-  <img src="images/side_view.png" alt="Side view over one player's shoulder" width="49%">
-  <img src="images/overhead_vision.png" alt="Overhead camera with the detected squares and pieces marked" width="49%">
-</p>
-
-*Left: side view from behind one of the players. Right: what the overhead camera sees at the start and after the four demo scenarios, with the detector's board grid and piece labels drawn on.*
+![What the overhead camera sees, with the detected grid and pieces drawn on](images/overhead_vision.png)
 
 ## How it works
 
-1. **Look.** The overhead camera grabs a 640×360 frame. The camera sits on an L-shaped boom next to the arm base, so it never moves relative to the board.
-2. **Read the board.** A homography maps pixels to board millimetres using the four board corners, which were measured on a real MuJoCo frame. For each of the 64 squares the detector decides if it's empty, white or black, and finds the piece's centre. That's how it notices a piece that's been pushed a few mm off its square. If the arm is in the way of the board, the frame is thrown out.
-3. **Compare.** The observed board is diffed against the position the game expects (python-chess, with Stockfish if it's installed, otherwise a small minimax). The result is one of four things:
-   - legal move: the engine picks a reply and the arm plays it
-   - illegal move: `cheating_detected` alert, piece moved back
-   - displaced piece: `piece_displaced` alert, piece re-centred on its square
-   - missing piece: `piece_missing` alert, a spare of the same colour brought in from the tray
-4. **Move.** The arm does inverse kinematics for the SO-101, then pick, lift, carry, release. After the move it takes a second look. If the grasp slipped it retries once; if it fails again it raises `manipulation_failed`.
+```
+overhead camera -> board reader -> python-chess referee -> 6-DOF IK planner -> SO-101 arm
+      ^                                                                            |
+      +------------------------------ second look ---------------------------------+
+```
 
-The scene is a chess table with two players sitting across from each other, the arm on the side between them, a chess clock, trays for captured and spare pieces, and the camera boom.
+1. **Look.** The overhead camera returns a 640x360 frame. It is mounted on a boom that does not move relative to the board.
+2. **Read the board.** A homography measured on a real MuJoCo frame maps pixels to board millimetres. For each of the 64 squares the reader decides empty, white or black, and finds where the piece's centre is. A frame where the arm blocks the board is discarded.
+3. **Referee.** The reading is compared with the position python-chess expects (Stockfish if installed, otherwise a small built-in minimax). The camera only sees colour, so the referee works out which piece moved from the colour changes:
+
+   | Ruling | What happened | What the arm does |
+   |---|---|---|
+   | LEGAL | a legal move | engine picks a reply, arm plays it |
+   | ILLEGAL | a piece moved where it can't go, or two pieces swapped squares | `cheating_detected` alert, pieces put back |
+   | PHANTOM | a piece appeared from nowhere | alert, piece removed to the capture tray |
+   | MISSING | a piece disappeared without a capture | `piece_missing` alert, a spare of the same colour brought in, or the arm stops and waits if there is none |
+   | DISPLACED | a piece is pushed off its square centre | `piece_displaced` alert, piece re-centred |
+   | MULTI-CHANGE | several unrelated changes at once | nothing moves; it tells you |
+
+4. **Move.** IK for the SO-101 gives joint angles for each pick and place. Motion between waypoints uses a cosine ease (`0.5 * (1 - cos(pi * t))`) and a per-step joint limit, so the arm starts and stops smoothly instead of snapping. After every move the camera checks the board again; a slipped grasp is retried once, and a second failure raises `manipulation_failed`.
 
 ## Quick start
 
 Python 3.10+.
-
-**Linux / macOS**
-
-```bash
-git clone https://github.com/neomon-dev/cheat-catching-chess-arm.git
-cd cheat-catching-chess-arm
-python -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-```
 
 **Windows (PowerShell)**
 
@@ -48,69 +43,124 @@ python -m venv .venv
 pip install -e ".[dev]"
 ```
 
-Stockfish is optional (`sudo apt install stockfish`, or set `STOCKFISH_PATH`). Without it the engine falls back to its own minimax and everything still runs.
+**Linux / macOS**
 
-### Offline demo
+```bash
+git clone https://github.com/neomon-dev/cheat-catching-chess-arm.git
+cd cheat-catching-chess-arm
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
 
-No Cyberwave account needed, no credits used. It renders its own overhead frames and drives a mock arm through a legal move plus the three cheat cases:
+Stockfish is optional (`sudo apt install stockfish`, or set `STOCKFISH_PATH`).
+
+### Offline
+
+No Cyberwave account and no credits. The demo renders its own overhead frames and drives a mock arm through a legal move and three cheats:
 
 ```bash
 python scripts/demo_offline.py
 pytest
 ```
 
-### Live MuJoCo
+### Live in MuJoCo
 
-Needs a Cyberwave API key and a network that allows outbound `mqtt.cyberwave.com:8883`. Both commands start a **billable** MuJoCo simulation and stop it when they exit.
+You need a Cyberwave API key and a network that allows outbound `mqtt.cyberwave.com:8883`. Every mode below starts a **billable** MuJoCo simulation and stops it when the script exits, including on errors and Ctrl+C.
 
 ```powershell
 $env:CYBERWAVE_API_KEY = "your_key_here"
-python scripts/run_live_mujoco.py --check-motion
 python scripts/run_live_mujoco.py --demo
+python scripts/run_live_mujoco.py --interactive
+python scripts/run_live_mujoco.py --watch
 ```
 
-On Linux/macOS use `export CYBERWAVE_API_KEY=your_key_here` instead.
+On Linux/macOS use `export CYBERWAVE_API_KEY=your_key_here`.
 
-- `--check-motion` parks the arm, hovers over e4, opens and closes the gripper, reads the joint encoders back, grabs one overhead frame and stops.
-- `--demo` checks the start position from the camera, then runs the four scenarios: legal `e2e4` with an engine reply, illegal `e4c4`, a nudged king, and a stolen pawn.
+- `--check-motion` parks the arm, hovers over e4, opens and closes the gripper, reads the encoders back and grabs one frame.
+- `--demo` checks the start position from the camera, then runs four turns: legal `e2e4` with an engine reply, illegal `e4c4`, a nudged king, and a stolen pawn.
+- `--interactive` lets you cheat yourself, by command or by moving pieces in the Cyberwave viewer and pressing Enter.
+- `--watch` polls the camera every 1.5 s. Move, add or remove a piece in the Cyberwave viewer and the arm reacts on its own once the board has read the same twice in a row, so it doesn't fire while you are still dragging. Ctrl+C stops it after the current step.
+
+Watch options: `--poll-interval 2.0` (seconds between reads), `--stable-reads 3` (matching reads before acting), `--overlay-path my_overlay.png`.
+
+### Interactive commands
+
+| Command | Effect |
+|---|---|
+| Enter | you moved pieces in the viewer; referee the board now |
+| `move e2 e4` | move a piece (legal or not) |
+| `nudge e8` | push a piece off its square centre |
+| `remove e4` | take a piece off the board |
+| `add d4` | sneak the spare pawn onto an empty square |
+| `illegal` | a pawn of the side to move jumps sideways or diagonally |
+| `phantom` | the spare pawn appears on an empty centre square |
+| `theft` | a piece vanishes; the arm brings in the spare, or stops if there isn't one |
+| `swap` | a white and a black piece trade squares; the arm swaps them back through a free square |
+| `watch` | switch to watch mode; Ctrl+C brings you back to the prompt |
+| `board`, `reset`, `help`, `quit` | |
+
+The one-word cheats pick their squares from the current position, so they keep working as the game goes on.
+
+After every turn the terminal prints the board as the camera saw it next to the board as it is now, with the changed squares in brackets, the side to move, the detected change and the ruling. The output is plain ASCII, so it looks the same in Windows PowerShell 5.1.
+
+```
+   CAMERA SAW                         BOARD NOW
+     a  b  c  d  e  f  g  h             a  b  c  d  e  f  g  h
+   +------------------------+         +------------------------+
+ 8 | .  .  .  .  k  .  .  r | 8     8 | .  .  .  .  k  .  .  r | 8
+ 7 | .  .  .  .  p  .  .  . | 7     7 | .  .  .  .  p  .  .  . | 7
+ ...
+ 2 | .  .  . [P][.] .  .  . | 2     2 | .  .  .  .  P  .  .  . | 2
+ 1 | .  .  .  .  K  .  .  R | 1     1 | .  .  .  .  K  .  .  R | 1
+   +------------------------+         +------------------------+
+ side to move : white
+ detected     : e2 -> d2
+ ruling       : ILLEGAL
+ result       : OK  (retries 0)
+```
+
+Each detection also rewrites `artifacts/live_vision_overlay.png`: the overhead frame with the 64-square grid, the pieces it found, the changed squares and an arrow for the move, under a coloured banner with the ruling. Numbered before/after frames for every turn go to `artifacts/live_frames/`.
 
 ## Project layout
 
 ```
 src/chess_arm/
-  board.py        square names, grid indices, board millimetres, tray slots
-  vision.py       homography, square occupancy and piece centres
-  engine.py       python-chess + Stockfish or minimax
-  sabotage.py     sorts the observed board into legal / illegal / displaced / missing
+  board.py        square names, board millimetres, tray slots
+  vision.py       homography, square occupancy, piece centres, annotated frames
+  engine.py       python-chess with Stockfish or minimax
+  sabotage.py     the referee: legal / illegal / swap / phantom / missing / displaced
   kinematics.py   IK, joint limits, reach check
   so101_kin.py    SO-101 link lengths from the catalog model
-  planner.py      pick-lift-carry-release moves, captures, castling
+  planner.py      pick-lift-carry-release trajectories, cosine easing
   robot.py        mock arm for offline runs, Cyberwave adapter for the live twin
   controller.py   look, decide, act, look again, retry once
-  metrics.py      summary of a run
+  watch.py        camera polling with a stability check
+  presets.py      the one-word cheats
+  hud.py          ASCII board, rulings, vision overlay
+  metrics.py      run summary
 scripts/
-  demo_offline.py       offline demo
-  run_live_mujoco.py    live check and demo in MuJoCo
-  make_assets.py        builds the board and piece GLBs in assets/
-  upload_assets.py      uploads those assets to Cyberwave
-  setup_scene.py        older v1 scene (cylinders as pieces)
-  setup_scene_v2.py     current scene: board, pieces, table, players, props
-  add_board.py          adds just the board to a scene
-  setup_cameras.py      overhead camera and hero camera
-  cw_common.py          shared Cyberwave helpers for the scripts
-assets/                 GLB meshes for the board and pieces
-config/scene_config.json  twin ids, board geometry, camera corners
-images/                 screenshots used above
-tests/                  pytest suite, plus a saved MuJoCo overhead frame
+  demo_offline.py           offline demo
+  run_live_mujoco.py        live check, demo, interactive and watch modes
+  make_assets.py            builds the board and piece GLBs in assets/
+  upload_assets.py          uploads them to Cyberwave
+  setup_scene.py            board and pieces for the current scene
+  setup_scene_cylinders.py  first scene, with cylinders as pieces
+  add_board.py              adds only the board to a scene
+  setup_cameras.py          overhead and hero cameras
+  cw_common.py              shared Cyberwave helpers
+config/scene_config.json    twin ids, board geometry, camera corners
+tests/                      pytest suite, plus a saved MuJoCo overhead frame
 ```
 
-## Notes / known quirks
+## Notes
 
-- MQTT port 8883 has to be reachable from your machine. On some networks or campus Wi-Fi it's blocked, and the arm then won't get joint commands.
-- Don't set `CYBERWAVE_WORKSPACE_ID`. With a workspace id set, the SO-101 catalog asset came back as "not found".
-- MuJoCo can take a minute or two to start, especially right after a previous run shut down. The live script waits up to 240 s.
-- The sim is stopped automatically when the script exits, including on errors, so it doesn't keep using credits.
-- The arm spawns at all-zero joints, which lays it flat across the board. Its parked pose is saved before the sim starts so it comes up out of the camera's way.
-- The camera only sees piece colour, not piece type, so a promotion is assumed to be a queen.
-- `setup_scene_v2.py` refuses to run if that scene already exists in the account, so you don't end up with duplicate twins.
-- Built for Cyberwave Builders Cohort 3.
+- Port 8883 must be reachable. Some campus and office networks block it, and then the arm gets no joint commands.
+- Don't set `CYBERWAVE_WORKSPACE_ID`. With it set, the SO-101 catalog asset comes back as "not found".
+- MuJoCo can take a minute or two to start, especially right after a previous run. The script waits up to 240 s.
+- The arm would spawn lying across the board, so its parked pose is saved before the simulation starts.
+- The camera can't tell piece types apart, so a promotion is assumed to be a queen, and swapping two pieces of the same colour is invisible to it. The `swap` cheat always swaps a white piece with a black one.
+- In simulation the gripper's grasp is backed up by moving the held piece twin along with the jaws; a 22 g piece in soft MuJoCo jaws isn't reliable enough on its own.
+- `setup_scene.py` refuses to run if the scene already exists, so you don't end up with duplicate twins.
+
+Built for Cyberwave Builders Cohort 3.

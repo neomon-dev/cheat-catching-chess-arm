@@ -8,7 +8,7 @@ frame, and record an alert payload.
 grasp on purpose, and renders the synthetic camera. Nothing here talks to
 the network.
 
-:class:`CyberwaveRobotBackend` is the Phase 2 adapter. It only calls SDK
+:class:`CyberwaveRobotBackend` is the live Cyberwave adapter. It only calls SDK
 surfaces that are in the uploaded Cyberwave sources or the SO-101 picking
 tutorial:
 
@@ -170,6 +170,15 @@ class MockRobotBackend:
             raise ValueError(f"{square} is not empty")
         x_mm, y_mm, _z = self.geometry.square_center_mm(square)
         self.pieces.append(SimPiece(color=color, kind=kind, x_mm=x_mm, y_mm=y_mm, square=square, location="board"))
+
+    def swap(self, first: str, second: str) -> None:
+        """Human cheat: trade the pieces on two occupied squares."""
+        a = self._require(first)
+        b = self._require(second)
+        ax, ay, _z = self.geometry.square_center_mm(first)
+        bx, by, _z = self.geometry.square_center_mm(second)
+        a.x_mm, a.y_mm, a.square = bx, by, second
+        b.x_mm, b.y_mm, b.square = ax, ay, first
 
     def steal(self, square: str) -> None:
         """Remove the piece on ``square`` from the table without a capture."""
@@ -403,7 +412,7 @@ def _read_joint_radians(robot: Any, name_map: dict[str, str]) -> dict[str, float
 
 
 class CyberwaveRobotBackend:
-    """Phase 2 adapter. Construct it, then :meth:`connect` when a twin should move.
+    """Live Cyberwave adapter. Construct it, then :meth:`connect` when a twin should move.
 
     ``runtime_mode="simulation"`` is forwarded to ``cw.affect``, which starts
     a billable MuJoCo instance for the twin's environment. Use
@@ -859,7 +868,7 @@ class CyberwaveRobotBackend:
                 time.sleep(0.1)
                 drift = self.verify_encoders(expected_deg)
         if drift:
-            detail = ", ".join(f"{name}={error:+.2f}°" for name, error in sorted(drift.items()))
+            detail = ", ".join(f"{name}={error:+.2f} deg" for name, error in sorted(drift.items()))
             raise RuntimeError(f"encoder drift after command: {detail}")
 
 

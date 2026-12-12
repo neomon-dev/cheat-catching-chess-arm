@@ -25,7 +25,7 @@
       -0.145,
       -0.2031
     ],
-    "note": "v5: the SO-101 stands on the left (-x) green mat beside the Black (terracotta) player, reaching across the board along world +x. xyz_m is the base link origin; the shoulder-pan axis sits (0.0208, -0.0231) m from it in the arm's own frame, i.e. (+0.0231, +0.0208) m in the world at yaw +90, giving pan_axis_world_m. planner/board transform world points into the arm frame with this pose before IK (BoardGeometry.world_to_arm)."
+    "note": "the SO-101 stands on the left (-x) green mat beside the Black (terracotta) player, reaching across the board along world +x. xyz_m is the base link origin; the shoulder-pan axis sits (0.0208, -0.0231) m from it in the arm's own frame, i.e. (+0.0231, +0.0208) m in the world at yaw +90, giving pan_axis_world_m. planner/board transform world points into the arm frame with this pose before IK (BoardGeometry.world_to_arm)."
   },
   "camera_twin_id": "d8b50970-0caa-4c1b-92d7-0dd46994d762",
   "camera_asset": "cyberwave/standard-cam",
@@ -124,7 +124,7 @@
       0.0208,
       -0.2031
     ],
-    "axes": "board ranks increase toward -y, files a->h toward +x (unchanged); from the v5 arm pose the arm reaches along +x, so a-file is its near side and h-file its far side",
+    "axes": "board ranks increase toward -y, files a->h toward +x (unchanged); from the arm pose the arm reaches along +x, so a-file is its near side and h-file its far side",
     "board_slab": "fixed custom GLB twins: walnut frame (raised bevel 101.6-116.0 mm from centre, base to 117.2 mm) + tray rims + clock case (board_frame), maple light squares (board_light), walnut dark squares (board_dark), brass trim (board_trim), ivory 9.5 mm Liberation Sans Bold a-h / 1-8 coordinates on the rim (board_coords, collision-free); squares top z=0.004 m, 234.4x234.4 mm incl. frame, 25 mm squares, a1 dark; centred on board_center_m",
     "top_surface_z_m": 0.004,
     "piece_base_z_m": 0.0043,
@@ -286,7 +286,7 @@
         "pixel_diff_vs_base": 0.01545138888888889,
         "hdr": {}
       },
-      "v1": {
+      "joint_update_absolute": {
         "cmd": "joint_update",
         "data": {
           "mode": "absolute",
@@ -299,7 +299,7 @@
         "pixel_diff_vs_base": 0.22722800925925926,
         "hdr": {}
       },
-      "v2": {
+      "joint_update_positions": {
         "cmd": "joint_update",
         "data": {
           "positions": {
@@ -310,7 +310,7 @@
         "pixel_diff_vs_base": 0.2275954861111111,
         "hdr": {}
       },
-      "v3": {
+      "set_joints": {
         "cmd": "set_joints",
         "data": {
           "positions": {
@@ -350,7 +350,6 @@
     }
   },
   "scene_version": 3,
-  "v1_backup": "scene_config_v1_backup.json",
   "board_twin_ids": {
     "board_frame": "d5183028-a450-47fc-a737-7541959b4e0c",
     "board_light": "ae3186a0-5f7a-4a09-a11f-93c7870db65b",
@@ -392,7 +391,7 @@
       -0.2,
       0.08
     ],
-    "note": "v5: 3/4 view from the +x/-y corner so the orange player's head does not hide the SO-101 and camera stand on the left green mat; frames both players, the board, the arm and the stand"
+    "note": "3/4 view from the +x/-y corner so the orange player's head does not hide the SO-101 and camera stand on the left green mat; frames both players, the board, the arm and the stand"
   },
   "visual_upgrade_results": {
     "custom_glb_in_mujoco": "works (movable pieces + fixed board), per-twin material colour via universal-schema patch; GLB vertex colours/multi-material are ignored (single flat colour per twin) so board is split into 3 twins",
@@ -403,7 +402,7 @@
     ]
   },
   "overhead_homography": {
-    "source": "measured on a real 640x360 MuJoCo latest-frame of scene v3 (arm spawned parked); inner checker grid lines fitted to ~0.1 px, 17.35 px per 25 mm square, tests/fixtures/mujoco_overhead_start.png",
+    "source": "measured on a real 640x360 MuJoCo latest-frame of the scene (arm spawned parked); inner checker grid lines fitted to ~0.1 px, 17.35 px per 25 mm square, tests/fixtures/mujoco_overhead_start.png",
     "image_size_px": [
       640,
       360
@@ -428,7 +427,7 @@
     ],
     "corner_order": "outer corner of the 8x8 playing area at a1, h1, h8, a8 (matches BoardGeometry.corners_mm())",
     "axes": "image +u follows world -y (rank 1 on the left, ranks increase to the right); image -v follows world +x (file a at the bottom, file h at the top)",
-    "note": "a1 is a dark square (standard parity) in scene v3; detect_board does not depend on that parity."
+    "note": "a1 is a dark square (standard parity) in this scene; detect_board does not depend on that parity."
   },
   "spare_twin_ids": {
     "spare_white_pawn": {
@@ -457,8 +456,8 @@
       350.0,
       150.0
     ],
-    "felt_note": "v5: one green felt mat (props_felt, 0.6 mm above the table top) left of the board carries the arm, camera stand, spare pieces (north end) and capture graveyard (south end); pieces resting on it need z=0.0024. hold_bay_mm is the on-table parking spot where the grasp assist keeps a gripped piece between the grasp and the first carry waypoint",
-    "spare_note": "v5: spare tray = north end of the left mat, capture graveyard = south end"
+    "felt_note": "one green felt mat (props_felt, 0.6 mm above the table top) left of the board carries the arm, camera stand, spare pieces (north end) and capture graveyard (south end); pieces resting on it need z=0.0024. hold_bay_mm is the on-table parking spot where the grasp assist keeps a gripped piece between the grasp and the first carry waypoint",
+    "spare_note": "spare tray = north end of the left mat, capture graveyard = south end"
   },
   "prop_twin_ids": {
     "board_trim": "1fdae4bf-4c2e-4384-9dab-0b8691b5277b",
@@ -471,10 +470,10 @@
     "props_jacket_b": "a520c5dc-8c41-413e-9415-92264aaac991",
     "spare_white_pawn": "1873dbdd-62bb-4f05-8df3-f7333c3e6acf"
   },
-  "players_note": "v5 seating: White player (navy, props_jacket_a) behind rank 1 at (0.0208, 0.0788) facing -y, centred on the board centre x directly opposite the Black player; Black player (terracotta, props_jacket_b) behind rank 8 at (0.0208, -0.485) facing +y, so the two players face each other squarely across the board (both 0.282 m from the board centre); the SO-101 and the camera stand sit on the left green mat beside the board, level with the board centre; chess clock centred on the h-file edge at (0.193, -0.2031), long axis along y, dials facing +x",
+  "players_note": "Seating: White player (navy, props_jacket_a) behind rank 1 at (0.0208, 0.0788) facing -y, centred on the board centre x directly opposite the Black player; Black player (terracotta, props_jacket_b) behind rank 8 at (0.0208, -0.485) facing +y, so the two players face each other squarely across the board (both 0.282 m from the board centre); the SO-101 and the camera stand sit on the left green mat beside the board, level with the board centre; chess clock centred on the h-file edge at (0.193, -0.2031), long axis along y, dials facing +x",
   "board_coords_twin_id": "a4c23942-3315-4189-8124-62add5c94ae1",
   "trays": {
-    "note": "v5: the +x capture tray is out of reach of the left-hand arm (>300 mm from the pan axis), so capture and spare slots live on the left mat. World millimetres, slot centres, graveyard filled in listed order.",
+    "note": "the +x capture tray is out of reach of the left-hand arm (>300 mm from the pan axis), so capture and spare slots live on the left mat. World millimetres, slot centres, graveyard filled in listed order.",
     "graveyard_slots_mm": [
       [
         -110.0,
@@ -552,10 +551,10 @@
       -0.2031,
       0.5
     ],
-    "note": "v5: moved from behind the arm on +y to the left mat behind the arm on -x; camera pose and overhead homography unchanged"
+    "note": "moved from behind the arm on +y to the left mat behind the arm on -x; camera pose and overhead homography unchanged"
   },
   "clock_bearing_asset_ids": {
-    "note": "v5d: clock centred on the h-file edge at (0.193, -0.2031), long axis along y, dials facing +x. Fresh asset UUIDs so MuJoCo does not serve cached meshes; twins unchanged (22 twins).",
+    "note": "clock centred on the h-file edge at (0.193, -0.2031), long axis along y, dials facing +x. Fresh asset UUIDs so MuJoCo does not serve cached meshes; twins unchanged (22 twins).",
     "clock_center_world_m": [
       0.193,
       -0.2031
