@@ -363,7 +363,7 @@
     "black_rook": "mohids-workspace/chess_black_rook",
     "white_pawn": "mohids-workspace/chess_white_pawn",
     "black_pawn": "mohids-workspace/chess_black_pawn",
-    "board_frame": "mohids-workspace/chess_v5c_board_frame",
+    "board_frame": "mohids-workspace/chess_v5d_board_frame",
     "board_light": "mohids-workspace/chess_board_light",
     "board_dark": "mohids-workspace/chess_board_dark"
   },
@@ -374,7 +374,7 @@
     "black_rook": "785f15c2-8a2e-4961-966c-b30a6e8795d9",
     "white_pawn": "acff27e0-adb6-49e0-9b9d-fef0269dc6fe",
     "black_pawn": "1fe13560-ba84-44ca-8a3e-d1809eea3f92",
-    "board_frame": "42269c94-00c0-4fe7-a6b1-53ca85091db3",
+    "board_frame": "91190747-84d8-48ad-924a-e3f6a8e337ad",
     "board_light": "98fe1a0c-f796-4acb-9f81-f978655ec540",
     "board_dark": "8b940036-711a-4894-a367-40e7bb8cf970"
   },
@@ -471,7 +471,7 @@
     "props_jacket_b": "a520c5dc-8c41-413e-9415-92264aaac991",
     "spare_white_pawn": "1873dbdd-62bb-4f05-8df3-f7333c3e6acf"
   },
-  "players_note": "v5 seating: White player (navy, props_jacket_a) behind rank 1 at (0.0208, 0.0788) facing -y, centred on the board centre x directly opposite the Black player; Black player (terracotta, props_jacket_b) behind rank 8 at (0.0208, -0.485) facing +y, so the two players face each other squarely across the board (both 0.282 m from the board centre); the SO-101 and the camera stand sit on the left green mat beside the board, level with the board centre; chess clock at (0.1716, -0.372) on the Black (orange) player's right, dials facing him",
+  "players_note": "v5 seating: White player (navy, props_jacket_a) behind rank 1 at (0.0208, 0.0788) facing -y, centred on the board centre x directly opposite the Black player; Black player (terracotta, props_jacket_b) behind rank 8 at (0.0208, -0.485) facing +y, so the two players face each other squarely across the board (both 0.282 m from the board centre); the SO-101 and the camera stand sit on the left green mat beside the board, level with the board centre; chess clock centred on the h-file edge at (0.193, -0.2031), long axis along y, dials facing +x",
   "board_coords_twin_id": "a4c23942-3315-4189-8124-62add5c94ae1",
   "trays": {
     "note": "v5: the +x capture tray is out of reach of the left-hand arm (>300 mm from the pan axis), so capture and spare slots live on the left mat. World millimetres, slot centres, graveyard filled in listed order.",
@@ -555,10 +555,14 @@
     "note": "v5: moved from behind the arm on +y to the left mat behind the arm on -x; camera pose and overhead homography unchanged"
   },
   "clock_bearing_asset_ids": {
-    "note": "v5c: the clock-bearing GLBs were moved to fresh asset UUIDs because MuJoCo kept serving the cached meshes of the old asset UUIDs after re-upload; the twins are unchanged (22 twins).",
-    "board_frame": "42269c94-00c0-4fe7-a6b1-53ca85091db3",
-    "board_trim": "d62ba9eb-fe44-4e69-abb5-fe38cfd2bba0",
-    "props_rig": "d39d13c5-7931-412f-90af-cc4a44402b0a",
-    "props_ivory": "6944ee5e-1322-4aa2-bcaa-0e15d20a9d3b"
+    "note": "v5d: clock centred on the h-file edge at (0.193, -0.2031), long axis along y, dials facing +x. Fresh asset UUIDs so MuJoCo does not serve cached meshes; twins unchanged (22 twins).",
+    "clock_center_world_m": [
+      0.193,
+      -0.2031
+    ],
+    "board_frame": "91190747-84d8-48ad-924a-e3f6a8e337ad",
+    "board_trim": "8a720e85-a495-4a6b-a043-905e2211e6bb",
+    "props_rig": "6965aeb5-efb5-4f17-b354-9c8f9d955097",
+    "props_ivory": "95bd16df-a5a6-489e-92a5-2eefa69daa09"
   }
 }
