@@ -363,7 +363,7 @@
     "black_rook": "mohids-workspace/chess_black_rook",
     "white_pawn": "mohids-workspace/chess_white_pawn",
     "black_pawn": "mohids-workspace/chess_black_pawn",
-    "board_frame": "mohids-workspace/chess_board_frame",
+    "board_frame": "mohids-workspace/chess_v5c_board_frame",
     "board_light": "mohids-workspace/chess_board_light",
     "board_dark": "mohids-workspace/chess_board_dark"
   },
@@ -374,7 +374,7 @@
     "black_rook": "785f15c2-8a2e-4961-966c-b30a6e8795d9",
     "white_pawn": "acff27e0-adb6-49e0-9b9d-fef0269dc6fe",
     "black_pawn": "1fe13560-ba84-44ca-8a3e-d1809eea3f92",
-    "board_frame": "d1267be3-5e48-40f5-bcf0-e32df588ccea",
+    "board_frame": "42269c94-00c0-4fe7-a6b1-53ca85091db3",
     "board_light": "98fe1a0c-f796-4acb-9f81-f978655ec540",
     "board_dark": "8b940036-711a-4894-a367-40e7bb8cf970"
   },
@@ -553,5 +553,12 @@
       0.5
     ],
     "note": "v5: moved from behind the arm on +y to the left mat behind the arm on -x; camera pose and overhead homography unchanged"
+  },
+  "clock_bearing_asset_ids": {
+    "note": "v5c: the clock-bearing GLBs were moved to fresh asset UUIDs because MuJoCo kept serving the cached meshes of the old asset UUIDs after re-upload; the twins are unchanged (22 twins).",
+    "board_frame": "42269c94-00c0-4fe7-a6b1-53ca85091db3",
+    "board_trim": "d62ba9eb-fe44-4e69-abb5-fe38cfd2bba0",
+    "props_rig": "d39d13c5-7931-412f-90af-cc4a44402b0a",
+    "props_ivory": "6944ee5e-1322-4aa2-bcaa-0e15d20a9d3b"
   }
 }
