@@ -117,6 +117,9 @@ class Spare:
     kind: str
     point: tuple[float, float, float]
     available: bool = True
+    # Where the spare was stocked. ``point`` follows the piece (it moves when
+    # a confiscated spare lands in the graveyard); ``home`` is where it starts.
+    home: tuple[float, float, float] | None = None
 
 
 @dataclass
@@ -171,17 +174,47 @@ class TrayState:
         for point in self.spare_points:
             if any(spare.point == point for spare in self.spares):
                 continue
-            spare = Spare(color=color, kind=kind, point=point, available=True)
+            spare = Spare(color=color, kind=kind, point=point, available=True, home=point)
             self.spares.append(spare)
             return spare
         raise TrayEmptyError("no free spare slot left to stock")
 
     def take_spare(self, color: str, kind: str) -> Spare | None:
+        """Mark a spare as deployed (it is leaving its slot for the board)."""
         for spare in self.spares:
             if spare.available and spare.color == color and spare.kind == kind:
                 spare.available = False
                 return spare
         return None
+
+    def find_spare(self, color: str, kind: str) -> Spare | None:
+        """The spare of this colour and kind, whether it is in a tray or deployed."""
+        for spare in self.spares:
+            if spare.color == color and spare.kind == kind:
+                return spare
+        return None
+
+    def restock_spare(self, color: str, point: tuple[float, float, float], kind: str | None = None) -> Spare | None:
+        """A deployed spare was lifted off the board again and set down at ``point``.
+
+        The piece is now where the arm left it (a graveyard slot), not at
+        the slot it was stocked in, so the next recovery has to pick it up
+        from ``point``. Returns the spare, or ``None`` when none is deployed.
+        """
+        for spare in self.spares:
+            if not spare.available and spare.color == color and (kind is None or spare.kind == kind):
+                spare.point = point
+                spare.available = True
+                return spare
+        return None
+
+    def reset(self) -> None:
+        """Back to the stocked layout: empty graveyard, every spare at its home slot."""
+        self._grave_index = 0
+        for spare in self.spares:
+            spare.available = True
+            if spare.home is not None:
+                spare.point = spare.home
 
 
 class Planner:

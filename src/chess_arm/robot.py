@@ -197,6 +197,20 @@ class MockRobotBackend:
     def raise_alert(self, alert: dict[str, Any]) -> None:
         self.alerts.append(dict(alert))
 
+    def piece_at(self, x_mm: float, y_mm: float) -> bool:
+        """Is a grasp-able piece within the gripper's reach of this table point?"""
+        return self._nearest(x_mm, y_mm, ("board", "spare", "graveyard")) is not None
+
+    def add_spare(self, square: str, color: str = "white") -> None:
+        """Human cheat: sneak a stocked spare onto an empty board square."""
+        for piece in self.pieces:
+            if piece.location == "spare" and piece.color == color:
+                x_mm, y_mm, _z = self.geometry.square_center_mm(square)
+                piece.x_mm, piece.y_mm = x_mm, y_mm
+                piece.square, piece.location = square, "board"
+                return
+        raise KeyError(f"no {color} spare in the tray")
+
     def joint_degrees(self) -> dict[str, float]:
         return dict(self.joints)
 
@@ -786,6 +800,13 @@ class CyberwaveRobotBackend:
             return
         signal.signal(signal.SIGINT, self._previous_sigint)
         self._sigint_installed = False
+
+    def piece_at(self, x_mm: float, y_mm: float) -> bool | None:
+        """Is a piece twin tracked at this table point? ``None`` when nothing is tracked."""
+        assist = self.grasp_assist
+        if assist is None:
+            return None
+        return assist.nearest(x_mm, y_mm) is not None
 
     def raise_alert(self, alert: dict[str, Any]) -> None:
         if self._robot is None:

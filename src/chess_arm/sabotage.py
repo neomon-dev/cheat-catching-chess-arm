@@ -72,6 +72,7 @@ class Verdict:
     missing: list[MissingPiece] = field(default_factory=list)
     displaced: list[DisplacedPiece] = field(default_factory=list)
     alert: dict[str, Any] | None = None
+    color: str | None = None
 
 
 def color_map(board: chess.Board) -> dict[str, str]:
@@ -206,6 +207,7 @@ def classify(
             kind=EXTRA_PIECE,
             detail=f"extra {color} piece placed on {square}",
             offending_square=square,
+            color=color,
             alert=_alert(
                 "cheating_detected",
                 f"Extra piece placed on {square}",

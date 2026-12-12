@@ -279,6 +279,12 @@ class ClosedLoopController:
         ok, retries = self._execute_verified(
             trajectory, self.engine.board.copy(), [], trace, alert_types, what=f"remove extra {square}"
         )
+        if ok and verdict.color is not None:
+            # A sneaked-on piece is usually the stocked spare. It now lies in the
+            # graveyard slot, not in its spare slot, so a later recovery must
+            # pick it up from there instead of grasping an empty slot.
+            if self.trays.restock_spare(verdict.color, slot) is not None:
+                trace.append("the confiscated spare is back in stock at its new tray slot")
         self.metrics.record_recovery(ok)
         return ok, retries
 
@@ -327,6 +333,15 @@ class ClosedLoopController:
                 trace.append(
                     f"spare tray has no {missing.color} {missing.kind}; "
                     "halting for human approval"
+                )
+                self.metrics.record_recovery(False)
+                return False, retries
+            present = getattr(self.robot, "piece_at", lambda _x, _y: None)(spare.point[0], spare.point[1])
+            if present is False:
+                spare.available = True
+                trace.append(
+                    f"no {missing.color} {missing.kind} at the spare slot "
+                    f"({spare.point[0]:.1f}, {spare.point[1]:.1f}); halting for human approval"
                 )
                 self.metrics.record_recovery(False)
                 return False, retries

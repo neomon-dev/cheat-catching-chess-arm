@@ -139,14 +139,46 @@ def reset_scene_pieces(assist: SimGraspAssist, scene: dict, geometry) -> None:
     """
     settle, assist.settle_s = assist.settle_s, 0.0
     try:
+        # Spares first: a spare standing on the board (it filled in for a removed
+        # piece) must leave before the original piece is teleported back onto
+        # that square, or the two collide and the pawn is shoved off-centre.
+        for info in scene.get("spare_twin_ids", {}).values():
+            assist.move(info["twin_id"], info["x_mm"], info["y_mm"])
         for square, info in scene["piece_twin_ids"].items():
             x_mm, y_mm, _z = geometry.square_center_mm(square)
             assist.move(info["twin_id"], x_mm, y_mm)
-        for info in scene.get("spare_twin_ids", {}).values():
-            assist.move(info["twin_id"], info["x_mm"], info["y_mm"])
     finally:
         assist.settle_s = settle
     time.sleep(PIECE_SETTLE_S)
+
+
+def add_spare_to_square(assist: SimGraspAssist, trays: TrayState, scene: dict, geometry, square: str) -> None:
+    """``add <sq>``: sneak the spare pawn onto an empty square, keeping the tray books in step.
+
+    The spare is a single piece that moves around: it starts in its tray slot,
+    a recovery or this command puts it on the board, and the arm lifts a
+    sneaked-on spare off into a graveyard slot. The tray state has to follow it
+    (``trays.take_spare`` here, ``trays.restock_spare`` when the controller
+    confiscates it), otherwise a later recovery grasps an empty slot.
+    """
+    spares = list(scene.get("spare_twin_ids", {}).values())
+    if not spares:
+        raise ValueError("no spare piece twin to add")
+    x_mm, y_mm, _z = geometry.square_center_mm(square)
+    if assist.nearest(x_mm, y_mm) is not None:
+        raise ValueError(f"{square} is not empty")
+    spare = spares[0]
+    twin_id = spare["twin_id"]
+    sx, sy = assist.positions.get(twin_id, (spare["x_mm"], spare["y_mm"]))
+    if assist.on_board(sx, sy):
+        where = geometry.mm_to_square(sx, sy) or "the board"
+        raise ValueError(
+            f"the spare {spare['color']} pawn is already on the board ({where}), "
+            "e.g. it filled in for a removed piece; type 'reset' to put it back in its tray"
+        )
+    if trays.take_spare(spare["color"], spare["kind"]) is None:
+        raise ValueError("the spare pawn is not available in the tray; type 'reset'")
+    assist.move(twin_id, x_mm, y_mm)
 
 
 def run_demo_sequence(controller: ClosedLoopController, assist: SimGraspAssist, scene: dict, geometry) -> dict:
@@ -291,6 +323,7 @@ def live_interactive(backend: CyberwaveRobotBackend, scene: dict) -> int:
             break
         if parts and parts[0] == "reset":
             reset_scene_pieces(assist, scene, geometry)
+            controller.trays.reset()  # spare back in its slot, graveyard empty
             engine.board.set_fen(scene.get("start_fen") or chess.STARTING_FEN)
             print("board reset to start position")
             continue
@@ -307,17 +340,7 @@ def live_interactive(backend: CyberwaveRobotBackend, scene: dict) -> int:
                 assist.move(twin_on(parts[1]), 300.0, -40.0)
                 label = f"remove {parts[1]}"
             elif parts and parts[0] == "add" and len(parts) == 2:
-                spares = list(scene.get("spare_twin_ids", {}).values())
-                if not spares:
-                    raise ValueError("no spare piece twin to add")
-                x_mm, y_mm, _z = geometry.square_center_mm(parts[1])
-                if assist.nearest(x_mm, y_mm) is not None:
-                    raise ValueError(f"{parts[1]} is not empty")
-                spare = spares[0]
-                sx, sy = assist.positions.get(spare["twin_id"], (spare["x_mm"], spare["y_mm"]))
-                if assist.on_board(sx, sy):
-                    raise ValueError("the spare piece is already on the board")
-                assist.move(spare["twin_id"], x_mm, y_mm)
+                add_spare_to_square(assist, controller.trays, scene, geometry, parts[1])
                 label = f"add {parts[1]}"
             elif not parts:
                 turn += 1
