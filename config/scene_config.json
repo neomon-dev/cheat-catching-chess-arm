@@ -471,7 +471,7 @@
     "props_jacket_b": "a520c5dc-8c41-413e-9415-92264aaac991",
     "spare_white_pawn": "1873dbdd-62bb-4f05-8df3-f7333c3e6acf"
   },
-  "players_note": "v5 seating: White player (navy, props_jacket_a) behind rank 1 at (-0.200, 0.140) facing -y; Black player (terracotta, props_jacket_b) behind rank 8 at (0.0208, -0.485) facing +y; the SO-101 and the camera stand sit on the left green mat between them, level with the board centre; chess clock at (-0.130, -0.372)",
+  "players_note": "v5 seating: White player (navy, props_jacket_a) behind rank 1 at (0.0208, 0.0788) facing -y, centred on the board centre x directly opposite the Black player; Black player (terracotta, props_jacket_b) behind rank 8 at (0.0208, -0.485) facing +y, so the two players face each other squarely across the board (both 0.282 m from the board centre); the SO-101 and the camera stand sit on the left green mat beside the board, level with the board centre; chess clock at (-0.130, -0.372)",
   "board_coords_twin_id": "a4c23942-3315-4189-8124-62add5c94ae1",
   "trays": {
     "note": "v5: the +x capture tray is out of reach of the left-hand arm (>300 mm from the pan axis), so capture and spare slots live on the left mat. World millimetres, slot centres, graveyard filled in listed order.",
