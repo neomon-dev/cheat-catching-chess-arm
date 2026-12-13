@@ -102,10 +102,14 @@ class Pose:
     label: str
     event: str | None = None
     hold_s: float = 0.0
+    # True on a keyframe the arm must demonstrably reach (read back from the
+    # encoders) before the next step: the pose above a grasp and the pose
+    # above a drop, so the jaws never close or open short of the piece.
+    verify: bool = False
 
     def copy(self) -> "Pose":
         return Pose(
-            dict(self.joints), self.x_mm, self.y_mm, self.z_mm, self.label, self.event, self.hold_s
+            dict(self.joints), self.x_mm, self.y_mm, self.z_mm, self.label, self.event, self.hold_s, self.verify
         )
 
 
@@ -385,7 +389,7 @@ class Planner:
         transit = self.geometry.transit_z_mm
         return [
             self._pose(px, py, transit, GRIPPER_OPEN_DEG, f"{label}: approach", hold_s=HOLD_TRAVEL_S),
-            self._pose(px, py, pz, GRIPPER_OPEN_DEG, f"{label}: descend", hold_s=HOLD_SETTLE_S),
+            self._pose(px, py, pz, GRIPPER_OPEN_DEG, f"{label}: descend", hold_s=HOLD_SETTLE_S, verify=True),
             self._pose(
                 px, py, pz, GRIPPER_SHUT_DEG, f"{label}: grasp", event="grasp", hold_s=HOLD_JAWS_S
             ),
@@ -395,7 +399,7 @@ class Planner:
             self._pose(
                 dx, dy, transit, GRIPPER_SHUT_DEG, f"{label}: carry", event=CARRY_EVENT, hold_s=HOLD_TRAVEL_S
             ),
-            self._pose(dx, dy, dz, GRIPPER_SHUT_DEG, f"{label}: lower", hold_s=HOLD_SETTLE_S),
+            self._pose(dx, dy, dz, GRIPPER_SHUT_DEG, f"{label}: lower", hold_s=HOLD_SETTLE_S, verify=True),
             self._pose(
                 dx, dy, dz, GRIPPER_OPEN_DEG, f"{label}: release", event="release", hold_s=HOLD_JAWS_S
             ),
@@ -413,6 +417,7 @@ class Planner:
         label: str,
         event: str | None = None,
         hold_s: float = 0.0,
+        verify: bool = False,
     ) -> Pose:
         # Poses stay in world millimetres (the grasp assist and vision use
         # them); the IK solves in the arm's own base frame.
@@ -421,7 +426,7 @@ class Planner:
         bad = self.limits.violations(joints)
         if bad:
             raise JointLimitError(f"gripper or wrist outside limits at {label}: {bad}")
-        return Pose(joints, x_mm, y_mm, z_mm, label, event, hold_s)
+        return Pose(joints, x_mm, y_mm, z_mm, label, event, hold_s, verify)
 
 
 def ramp(
@@ -476,6 +481,7 @@ def ramp(
                     label=end.label if last else f"{end.label} ({sample}/{count})",
                     event=end.event if last else None,
                     hold_s=end.hold_s if last else 0.0,
+                    verify=end.verify if last else False,
                 )
             )
     return poses

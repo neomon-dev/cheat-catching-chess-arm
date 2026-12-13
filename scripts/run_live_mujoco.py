@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import signal
 import sys
@@ -52,7 +53,7 @@ from chess_arm.hud import format_hud, render_overlay, to_ascii, write_overlay
 from chess_arm.presets import PRESET_NAMES, PresetError, choose_preset
 from chess_arm.sabotage import color_map
 from chess_arm.watch import BoardWatcher, StopFlag, sync_tracked_positions
-from chess_arm.kinematics import E4_HOVER_60_MM_DEG, PARKED_POSE_DEG, solve_ik
+from chess_arm.kinematics import E4_HOVER_60_MM_DEG, PARKED_POSE_DEG, forward_grasp, solve_ik
 from chess_arm.metrics import TrialMetrics
 from chess_arm.planner import GRIPPER_OPEN_DEG, GRIPPER_SHUT_DEG, Planner, TrayState
 from chess_arm.robot import CyberwaveRobotBackend, SimGraspAssist
@@ -130,6 +131,14 @@ def build_grasp_assist(backend: CyberwaveRobotBackend, scene: dict, geometry) ->
     for info in scene.get("spare_twin_ids", {}).values():
         heights[info["twin_id"]] = PIECE_HEIGHT_M.get(KIND_NAME.get(info.get("kind", "p"), "pawn"), 0.034)
     table = scene.get("table", {})
+
+    def tip_locator(joints_deg: dict[str, float]) -> tuple[float, float] | None:
+        """World (x, y) of the gripper from the measured joints (forward kinematics)."""
+        if not all(name in joints_deg for name in "12345"):
+            return None
+        local_x, local_y, _z = forward_grasp(joints_deg)
+        return geometry.arm_to_world(local_x, local_y)
+
     return SimGraspAssist(
         backend.client,
         positions,
@@ -141,6 +150,7 @@ def build_grasp_assist(backend: CyberwaveRobotBackend, scene: dict, geometry) ->
         felt_z_m=table.get("piece_rest_on_felt_z_m"),
         felt_rects_mm=tuple(tuple(float(v) for v in rect) for rect in table.get("felt_rects_mm", ())),
         hold_bay_mm=tuple(table.get("hold_bay_mm", (350.0, 150.0))),
+        tip_locator=tip_locator,
     )
 
 
@@ -165,6 +175,96 @@ def reset_scene_pieces(assist: SimGraspAssist, scene: dict, geometry) -> None:
     time.sleep(PIECE_SETTLE_S)
 
 
+PIECE_CLEARANCE_MM = 22.0
+OFF_BOARD_SLOTS_MM = tuple((300.0 + 40.0 * col, -40.0 - 36.0 * row) for col in range(2) for row in range(6))
+
+
+def twin_names(scene: dict) -> dict[str, str]:
+    """Twin id -> "white pawn" style name for every movable piece twin."""
+    names = {info["twin_id"]: info["piece"].replace("_", " ") for info in scene["piece_twin_ids"].values()}
+    for info in scene.get("spare_twin_ids", {}).values():
+        names[info["twin_id"]] = f"{info['color']} {KIND_NAME.get(info.get('kind', 'p'), 'pawn')}"
+    return names
+
+
+def free_off_board_spot(assist: SimGraspAssist, ignore: str | None = None) -> tuple[float, float]:
+    """First table spot beside the board that no tracked piece twin is standing near."""
+    for x_mm, y_mm in OFF_BOARD_SLOTS_MM:
+        crowded = any(
+            math.hypot(px - x_mm, py - y_mm) < PIECE_CLEARANCE_MM
+            for twin_id, (px, py) in assist.positions.items()
+            if twin_id != ignore
+        )
+        if not crowded:
+            return (x_mm, y_mm)
+    raise ValueError("no free spot left beside the board; type 'reset'")
+
+
+def occupant_of(assist: SimGraspAssist, x_mm: float, y_mm: float, ignore: str | None = None) -> str | None:
+    """Tracked piece twin standing within one piece-width of the point, other than ignore."""
+    best, best_d = None, PIECE_CLEARANCE_MM
+    for twin_id, (px, py) in assist.positions.items():
+        if twin_id == ignore:
+            continue
+        d = math.hypot(px - x_mm, py - y_mm)
+        if d < best_d:
+            best, best_d = twin_id, d
+    return best
+
+
+def remove_piece(assist: SimGraspAssist, twin_id: str) -> tuple[float, float]:
+    """Take a piece off the board onto its own free spot, so removed pieces never stack."""
+    spot = free_off_board_spot(assist, ignore=twin_id)
+    assist.move(twin_id, *spot)
+    return spot
+
+
+def move_piece(assist: SimGraspAssist, scene: dict, geometry, source: str, dest: str) -> str:
+    """The "move <from> <to>" cheat: reject a blocked target, take a captured piece off first.
+
+    Two rigid bodies placed on the same spot make MuJoCo shove one of them
+    sideways, which the camera then reads as a different move. So a piece
+    is never put onto an occupied square: an own-colour (or the same)
+    square is refused before anything moves, and a capture lifts the captured
+    twin to a free spot off the board and lets it settle before the mover
+    arrives.
+    """
+    colors, names = twin_colors(scene), twin_names(scene)
+    sx, sy, _z = geometry.square_center_mm(source)
+    dx, dy, _z = geometry.square_center_mm(dest)
+    mover = assist.nearest(sx, sy)
+    if mover is None:
+        raise ValueError(f"no piece twin tracked on {source}")
+    if source == dest:
+        raise ValueError(f"{source} to {dest} is the same square; pick a different target")
+    victim = occupant_of(assist, dx, dy, ignore=mover)
+    if victim is not None:
+        if colors.get(victim) == colors.get(mover):
+            raise ValueError(
+                f"{dest} already holds a {names.get(victim, 'piece')}; pick an empty square or use 'swap'"
+            )
+        remove_piece(assist, victim)
+    assist.move(mover, dx, dy)
+    return f"move {source} -> {dest}" + (" (capture)" if victim is not None else "")
+
+
+def swap_pieces(assist: SimGraspAssist, geometry, first: str, second: str) -> None:
+    """Trade two pieces through the parking bay so the twins never overlap."""
+    ax, ay, _z = geometry.square_center_mm(first)
+    bx, by, _z = geometry.square_center_mm(second)
+    a_twin, b_twin = assist.nearest(ax, ay), assist.nearest(bx, by)
+    if a_twin is None or b_twin is None or a_twin == b_twin:
+        raise ValueError(f"need a piece on both {first} and {second} to swap")
+    settle, assist.settle_s = assist.settle_s, 0.0
+    try:
+        assist.move(a_twin, *assist.hold_bay_mm)
+        assist.move(b_twin, ax, ay)
+        assist.move(a_twin, bx, by)
+    finally:
+        assist.settle_s = settle
+    time.sleep(PIECE_SETTLE_S)
+
+
 def add_spare_to_square(assist: SimGraspAssist, trays: TrayState, scene: dict, geometry, square: str) -> None:
     """``add <sq>``: sneak the spare pawn onto an empty square, keeping the tray books in step.
 
@@ -178,8 +278,10 @@ def add_spare_to_square(assist: SimGraspAssist, trays: TrayState, scene: dict, g
     if not spares:
         raise ValueError("no spare piece twin to add")
     x_mm, y_mm, _z = geometry.square_center_mm(square)
-    if assist.nearest(x_mm, y_mm) is not None:
-        raise ValueError(f"{square} is not empty")
+    occupant = occupant_of(assist, x_mm, y_mm)
+    if occupant is not None:
+        held = twin_names(scene).get(occupant, "piece")
+        raise ValueError(f"{square} already holds a {held}; pick an empty square")
     spare = spares[0]
     twin_id = spare["twin_id"]
     sx, sy = assist.positions.get(twin_id, (spare["x_mm"], spare["y_mm"]))
@@ -351,27 +453,13 @@ def perform_preset(name: str, assist: SimGraspAssist, controller: ClosedLoopCont
         return twin_id
 
     if preset.action == "move":
-        src, dst = preset.squares
-        x_mm, y_mm, _z = geometry.square_center_mm(dst)
-        assist.move(twin_on(src), x_mm, y_mm)
+        move_piece(assist, scene, geometry, *preset.squares)
     elif preset.action == "add":
         add_spare_to_square(assist, controller.trays, scene, geometry, preset.squares[0])
     elif preset.action == "remove":
-        assist.move(twin_on(preset.squares[0]), *OFF_BOARD_SPOT_MM)
+        remove_piece(assist, twin_on(preset.squares[0]))
     elif preset.action == "swap":
-        first, second = preset.squares
-        a_twin, b_twin = twin_on(first), twin_on(second)
-        ax, ay, _z = geometry.square_center_mm(first)
-        bx, by, _z = geometry.square_center_mm(second)
-        settle, assist.settle_s = assist.settle_s, 0.0
-        try:
-            # Through the parking bay so the two twins never overlap in MuJoCo.
-            assist.move(a_twin, *assist.hold_bay_mm)
-            assist.move(b_twin, ax, ay)
-            assist.move(a_twin, bx, by)
-        finally:
-            assist.settle_s = settle
-        time.sleep(PIECE_SETTLE_S)
+        swap_pieces(assist, geometry, *preset.squares)
     return f"{name}: {preset.description}"
 
 
@@ -429,21 +517,25 @@ def run_watch(
 
 
 HELP = """commands:
-  <Enter>            you moved pieces in the Cyberwave viewer: referee the board now
-  move <from> <to>   move a piece, e.g. move e2 e4 (legal) or move e4 c4 (illegal)
-  nudge <sq>         push a piece off its square centre, e.g. nudge e8
-  remove <sq>        take a piece off the board, e.g. remove e4
-  add <sq>           sneak the spare pawn onto an empty square, e.g. add d4
-  watch              keep watching the camera and react on its own (Ctrl+C returns here)
-  board              print the current board
-  reset              put every piece back on its start square
-  help               this list
-  quit               stop (MuJoCo is stopped on exit)
+  <Enter>           you moved pieces in the Cyberwave viewer:
+                    referee the board now
+  move <from> <to>  move a piece, e.g. move e2 e4 (legal) or move e4 c4
+                    (illegal). Moving onto your own piece is refused;
+                    moving onto an enemy piece captures it
+  nudge <sq>        push a piece off its square centre, e.g. nudge e8
+  remove <sq>       take a piece off the board, e.g. remove e4
+  add <sq>          sneak the spare pawn onto an empty square, e.g. add d4
+  watch             keep watching the camera and react on its own
+                    (Ctrl+C returns here)
+  board             print the current board
+  reset             put every piece back on its start square
+  help              this list
+  quit              stop (MuJoCo is stopped on exit)
 one-word cheats (squares picked from the current position):
-  illegal            a pawn of the side to move jumps sideways or diagonally
-  phantom            the spare pawn appears on an empty centre square
-  theft              a piece vanishes; the arm brings the spare (or halts if none)
-  swap               a white and a black piece trade squares"""
+  illegal           a pawn of the side to move jumps sideways or diagonally
+  phantom           the spare pawn appears on an empty centre square
+  theft             a piece vanishes; the arm brings the spare (or halts)
+  swap              a white and a black piece trade squares"""
 
 
 def live_interactive(
@@ -504,15 +596,16 @@ def live_interactive(
             if command in PRESET_NAMES and len(parts) == 1:
                 label = perform_preset(command, assist, controller, scene, geometry)
             elif command == "move" and len(parts) == 3:
-                x_mm, y_mm, _z = geometry.square_center_mm(parts[2])
-                assist.move(twin_on(parts[1]), x_mm, y_mm)
-                label = f"move {parts[1]} -> {parts[2]}"
+                label = move_piece(assist, scene, geometry, parts[1], parts[2])
             elif command == "nudge" and len(parts) == 2:
                 kx, ky, _z = geometry.square_center_mm(parts[1])
-                assist.move(twin_on(parts[1]), kx, ky - 12.0)
+                mover = twin_on(parts[1])
+                if occupant_of(assist, kx, ky - 12.0, ignore=mover) is not None:
+                    raise ValueError(f"nudging {parts[1]} would push it into a neighbouring piece")
+                assist.move(mover, kx, ky - 12.0)
                 label = f"nudge {parts[1]}"
             elif command == "remove" and len(parts) == 2:
-                assist.move(twin_on(parts[1]), *OFF_BOARD_SPOT_MM)
+                remove_piece(assist, twin_on(parts[1]))
                 label = f"remove {parts[1]}"
             elif command == "add" and len(parts) == 2:
                 add_spare_to_square(assist, controller.trays, scene, geometry, parts[1])

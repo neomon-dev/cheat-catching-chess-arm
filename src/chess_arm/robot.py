@@ -435,6 +435,9 @@ class CyberwaveRobotBackend:
         encoder_settle_s: float = 2.0,
         step_s: float = 0.05,
         max_step_deg: float = MAX_STEP_DEG,
+        arrival_tolerance_deg: float = 4.0,
+        arrival_timeout_s: float = 3.0,
+        follow_every: int = 3,
     ) -> None:
         if runtime_mode not in ("simulation", "sim", "mujoco", "playground", "live", "real-world"):
             raise ValueError(f"unsupported runtime mode {runtime_mode!r}")
@@ -451,6 +454,17 @@ class CyberwaveRobotBackend:
         # (fake clients in tests).
         self.step_s = step_s
         self.max_step_deg = max_step_deg
+        # The soft MuJoCo servo trails the commanded set-point, so a pose is
+        # only "reached" once the encoders read within arrival_tolerance_deg
+        # of it (or have stopped moving, for a steady offset such as sag under
+        # gravity or a jaw stopped on a piece). encoder_tolerance_deg stays
+        # the looser limit past which the move counts as failed.
+        self.arrival_tolerance_deg = arrival_tolerance_deg
+        self.arrival_timeout_s = arrival_timeout_s
+        # While a piece is carried its twin follows the measured gripper every
+        # follow_every joint samples (needs the assist's tip_locator).
+        self.follow_every = max(1, int(follow_every))
+        self.arrival_log: list[tuple[str, bool]] = []
         self._batch_joints = True
         self._last_command: dict[str, float] | None = None
         self._client = client
@@ -595,13 +609,72 @@ class CyberwaveRobotBackend:
         for sample in glide_path(start, target, self.max_step_deg)[:-1]:
             self._send(sample)
 
+    def wait_for_arrival(
+        self,
+        expected_deg: dict[str, float],
+        *,
+        timeout_s: float | None = None,
+        strict: bool = False,
+    ) -> bool:
+        """Block until the encoders read the arm at expected_deg; True when it arrived.
+
+        Arrived means every joint is within arrival_tolerance_deg, or the
+        arm has stopped moving (a few identical reads in a row) within the looser
+        encoder_tolerance_deg: a soft servo that sags or a jaw stopped on a
+        piece never reaches the set-point exactly. Gives up after timeout_s
+        and returns False. Missing telemetry returns False, or raises when
+        strict. Nothing here moves the arm.
+        """
+        wait = self.arrival_timeout_s if timeout_s is None else timeout_s
+        deadline = time.monotonic() + wait
+        previous: dict[str, float] | None = None
+        still = 0
+        while True:
+            try:
+                measured = self.joint_degrees()
+            except Exception:
+                if strict:
+                    raise
+                return False
+            errors = {name: abs(measured[name] - want) for name, want in expected_deg.items() if name in measured}
+            if not errors:
+                if strict:
+                    raise RuntimeError(f"no telemetry for {sorted(expected_deg)}, cannot confirm the move")
+                return False
+            worst = max(errors.values())
+            if worst <= self.arrival_tolerance_deg:
+                return True
+            if previous is not None and max(abs(measured[name] - previous[name]) for name in errors) < 0.25:
+                still += 1
+            else:
+                still = 0
+            if still >= 4:
+                return worst <= self.encoder_tolerance_deg
+            if self.step_s <= 0 or time.monotonic() >= deadline:
+                return False
+            previous = measured
+            time.sleep(0.05)
+
     def execute(self, trajectory: Trajectory) -> None:
+        """Play a trajectory, firing each grasp-assist event only once the arm is there.
+
+        The joint stream is open loop: _send publishes a set-point and the
+        soft MuJoCo servo trails it. Firing a piece teleport the moment its
+        waypoint is sent puts the piece ahead of the visible gripper, so
+        every event pose is read back first: grasp, release and clear must
+        arrive (and pass the encoder check) and a carry waypoint waits for
+        arrival too, without failing the move. Keyframes marked verify (above
+        the grasp, above the drop) must arrive before the jaws close or open.
+        While a piece is carried it follows the measured gripper between
+        waypoints.
+        """
         if self._robot is None:
             raise RuntimeError("CyberwaveRobotBackend.connect() has not been called")
         assist = self.grasp_assist
         if assist is not None and hasattr(assist, "begin_trajectory"):
             assist.begin_trajectory()
         last: dict[str, float] | None = None
+        samples = 0
         try:
             if trajectory.poses:
                 # Lead in from wherever the arm is. The first keyframe is the
@@ -612,15 +685,24 @@ class CyberwaveRobotBackend:
                 commanded = self.limits.clamp(pose.joints)
                 self._send(commanded)
                 last = commanded
+                samples += 1
                 if pose.hold_s > 0 and self.step_s > 0:
                     time.sleep(pose.hold_s)
+                if pose.verify:
+                    arrived = self.wait_for_arrival(commanded)
+                    self.arrival_log.append((pose.label, arrived))
+                    self._require_encoders(commanded)
                 if pose.event is not None:
-                    # Carry waypoints are mid-flight visuals: no encoder poll,
-                    # which would stall the 20 Hz stream while the arm moves.
+                    # Wait for the arm itself, not the command: the teleport must
+                    # land where the gripper actually is.
+                    arrived = self.wait_for_arrival(commanded)
+                    self.arrival_log.append((pose.label, arrived))
                     if pose.event != CARRY_EVENT:
                         self._require_encoders(commanded)
                     if assist is not None:
                         assist.on_event(pose.event, pose.x_mm, pose.y_mm)
+                elif assist is not None and samples % self.follow_every == 0:
+                    self._follow_carried(assist)
             if last is not None:
                 self._require_encoders(last)
         except BaseException:
@@ -631,6 +713,16 @@ class CyberwaveRobotBackend:
             if self.park_before_capture:
                 self.park()
             assist.settle_recent()
+
+    def _follow_carried(self, assist: Any) -> None:
+        """Keep a carried piece under the measured gripper; never fails the move."""
+        follow = getattr(assist, "follow", None)
+        if follow is None or getattr(assist, "held", None) is None:
+            return
+        try:
+            follow(self.joint_degrees())
+        except Exception:
+            return
 
     def capture_frame(self) -> np.ndarray:
         """One overhead frame as RGB, taken from the parked pose.
@@ -1030,8 +1122,13 @@ class SimGraspAssist:
         carry_top_m: float = 0.060,
         carry_min_lift_m: float = 0.015,
         async_carry: bool = True,
+        tip_locator: Callable[[dict[str, float]], tuple[float, float] | None] | None = None,
     ) -> None:
         self.client = client
+        # joints_deg -> (x_mm, y_mm): world position of the gripper from
+        # forward kinematics, so a carried piece can follow the measured arm.
+        self.tip_locator = tip_locator
+        self._riding = False
         self.piece_heights_m = {str(k): float(v) for k, v in (piece_heights_m or {}).items()}
         self.carry_top_m = carry_top_m
         self.carry_min_lift_m = carry_min_lift_m
@@ -1088,9 +1185,29 @@ class SimGraspAssist:
         except Exception as exc:  # a dropped visual must not abort the move
             self.log.append(f"carry teleport failed: {exc}")
 
+    def follow(self, joints_deg: dict[str, float]) -> bool:
+        """Put the carried piece under the gripper's measured position. True when sent.
+
+        Only after the first carry waypoint (the piece stays parked in the
+        bay while the jaws are still closing and lifting) and only with a
+        tip_locator. The height is the usual carry height, which keeps the
+        piece above the table (never below its resting height).
+        """
+        if self.held is None or not self._riding or self.tip_locator is None:
+            return False
+        tip = self.tip_locator(joints_deg)
+        if tip is None:
+            return False
+        self._queue_teleport(self.held, float(tip[0]), float(tip[1]), self.carry_z(self.held))
+        return True
+
     def _carry(self, twin_id: str, x_mm: float, y_mm: float) -> None:
         z_m = self.carry_z(twin_id)
         self.carry_log.append((twin_id, float(x_mm), float(y_mm), z_m))
+        self._riding = True
+        self._queue_teleport(twin_id, x_mm, y_mm, z_m)
+
+    def _queue_teleport(self, twin_id: str, x_mm: float, y_mm: float, z_m: float) -> None:
         with self._carry_lock:
             self._carry_latest = (twin_id, float(x_mm), float(y_mm), z_m)
         if self._executor is None:
@@ -1158,6 +1275,7 @@ class SimGraspAssist:
     def on_event(self, event: str, x_mm: float, y_mm: float) -> None:
         if event == "grasp":
             self.held = self.nearest(x_mm, y_mm)
+            self._riding = False
             self.log.append(f"grasp at ({x_mm:.1f}, {y_mm:.1f}) -> {self.held or 'nothing'}")
             if self.held is not None:
                 bx, by = self.hold_bay_mm
@@ -1167,6 +1285,7 @@ class SimGraspAssist:
         elif event == "release" and self.held is not None:
             self._pending = (self.held, float(x_mm), float(y_mm))
             self.held = None
+            self._riding = False
             self.log.append(f"release {self._pending[0]} at ({x_mm:.1f}, {y_mm:.1f})")
         elif event == "clear" and self._pending is not None:
             self.flush_carry()
@@ -1186,6 +1305,7 @@ class SimGraspAssist:
         self.flush_carry()
         carried = self.held or (self._pending[0] if self._pending else None)
         self.held = None
+        self._riding = False
         self._pending = None
         if carried is not None and carried in self.positions:
             x_mm, y_mm = self.positions[carried]
