@@ -149,8 +149,7 @@ class ClosedLoopController:
         elif verdict.kind == NO_CHANGE:
             ok = True
         else:
-            ok = False
-            trace.append("unexplained board change; no motion commanded")
+            ok, retries = self._restore_position(observation, trace, alert_types)
         elapsed = time.perf_counter() - started
         self.metrics.record_turn(
             kind=verdict.kind,
@@ -333,6 +332,132 @@ class ClosedLoopController:
             if best is None or cost < best[0]:
                 best = (cost, square)
         return best[1] if best else None
+
+    MAX_RESTORE_STEPS = 6
+
+    def _restore_position(
+        self,
+        observation: BoardObservation,
+        trace: list[str],
+        alert_types: list[str],
+    ) -> tuple[bool, int]:
+        """Put the board back to the engine position after several changes at once.
+
+        The camera sees colour, so pieces are matched by colour: a piece
+        standing where the engine has nothing (or a piece of the other colour)
+        goes to the nearest hole of its colour, or to the graveyard when no
+        hole wants it. Holes still open afterwards are filled from the trays
+        with the kind the engine expects. Too many steps, or a plan that cannot
+        be reached, stops for a human instead.
+        """
+        from chess_arm.sabotage import color_map
+
+        expected = color_map(self.engine.board)
+        current = dict(observation.occupancy_map())
+        surplus = [sq for sq, colour in current.items() if colour != "empty" and expected[sq] != colour]
+        holes = [sq for sq, colour in expected.items() if colour != "empty" and current[sq] != colour]
+        if len(surplus) + len(holes) > 2 * self.MAX_RESTORE_STEPS:
+            trace.append(
+                f"{len(surplus)} misplaced and {len(holes)} missing pieces is too much to undo; "
+                "halting for a human"
+            )
+            return False, 0
+        self._emit(
+            {
+                "name": "Cheating detected: several changes at once",
+                "description": (
+                    f"{len(surplus)} piece(s) where they should not be and {len(holes)} square(s) "
+                    "missing their piece. Putting the position back."
+                ),
+                "alert_type": "cheating_detected",
+                "severity": "warning",
+                "category": "business",
+                "source_type": "simulation",
+            },
+            trace,
+            alert_types,
+        )
+
+        def distance(a: str, b: str) -> float:
+            ax, ay, _ = self.geometry.square_center_mm(a)
+            bx, by, _ = self.geometry.square_center_mm(b)
+            return ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5
+
+        def pick_point(square: str) -> tuple[float, float, float]:
+            dx, dy = observation.offset_mm(square)
+            cx, cy, _z = self.geometry.square_center_mm(square)
+            return (cx + dx, cy + dy, self.geometry.grasp_z_mm)
+
+        transfers: list[tuple[Any, Any, str]] = []
+        confiscated: list[tuple[str, tuple[float, float, float]]] = []
+        pending = list(surplus)
+        while pending:
+            progressed = False
+            for source in list(pending):
+                colour = current[source]
+                targets = [h for h in holes if expected[h] == colour and current[h] == "empty"]
+                if not targets:
+                    continue
+                target = min(targets, key=lambda h: distance(source, h))
+                transfers.append((pick_point(source), self.geometry.grasp_mm(target), f"put back {source} to {target}"))
+                current[target], current[source] = colour, "empty"
+                pending.remove(source)
+                progressed = True
+            if progressed:
+                continue
+            # No surplus piece has a free hole of its colour: the first one goes
+            # to the graveyard, which may free a hole for the others.
+            source = pending.pop(0)
+            try:
+                slot = self.trays.take_graveyard()
+            except TrayEmptyError as exc:
+                trace.append(f"restore plan failed: {exc}")
+                self.metrics.record_recovery(False)
+                return False, 0
+            transfers.append((pick_point(source), slot, f"remove {source} to tray"))
+            confiscated.append((current[source], slot))
+            current[source] = "empty"
+        if len(transfers) > self.MAX_RESTORE_STEPS:
+            trace.append(f"undoing this takes {len(transfers)} moves; halting for a human")
+            return False, 0
+        retries = 0
+        if transfers:
+            trace.append("restoring the position: " + "; ".join(label for _p, _q, label in transfers))
+            interim = self.engine.board.copy()
+            for square in [h for h in holes if current[h] != expected[h]]:
+                interim.remove_piece_at(chess.parse_square(square))
+            try:
+                trajectory = self.planner.plan_sequence(transfers)
+            except (UnreachableError, JointLimitError) as exc:
+                trace.append(f"restore plan failed: {exc}")
+                self.metrics.record_recovery(False)
+                return False, 0
+            placed = [label.rsplit(" ", 1)[-1] for _p, _q, label in transfers if label.startswith("put back")]
+            ok, retries = self._execute_verified(
+                trajectory, interim, placed, trace, alert_types, what="restore position"
+            )
+            if not ok:
+                self.metrics.record_recovery(False)
+                return False, retries
+            for colour, slot in confiscated:
+                if self.trays.restock_spare(colour, slot) is not None:
+                    trace.append("the confiscated spare is back in stock at its new tray slot")
+        refill = [h for h in holes if current[h] != expected[h]]
+        if transfers and not refill:
+            self.metrics.record_recovery(True)
+        for square in refill:
+            piece = self.engine.board.piece_at(chess.parse_square(square))
+            assert piece is not None
+            missing = MissingPiece(
+                square=square,
+                color="white" if piece.color == chess.WHITE else "black",
+                kind=piece.symbol().lower(),
+            )
+            ok, more = self._return_piece(missing, trace, alert_types, why="missing")
+            retries += more
+            if not ok:
+                return False, retries
+        return True, retries
 
     def _remove_extra(
         self,

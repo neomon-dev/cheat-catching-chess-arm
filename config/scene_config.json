@@ -436,6 +436,13 @@
       "kind": "p",
       "x_mm": -112.2,
       "y_mm": -119.1
+    },
+    "spare_black_pawn": {
+      "twin_id": "8d21f620-9048-4aba-80e0-18876ce44836",
+      "color": "black",
+      "kind": "p",
+      "x_mm": -136.2,
+      "y_mm": -119.1
     }
   },
   "table": {
@@ -468,7 +475,8 @@
     "props_skin": "3309bfb2-b729-4b3f-b67d-cc039ec2b7d5",
     "props_jacket_a": "2cef587b-368b-4397-8a8d-6d5cde2c268a",
     "props_jacket_b": "a520c5dc-8c41-413e-9415-92264aaac991",
-    "spare_white_pawn": "1873dbdd-62bb-4f05-8df3-f7333c3e6acf"
+    "spare_white_pawn": "1873dbdd-62bb-4f05-8df3-f7333c3e6acf",
+    "spare_black_pawn": "8d21f620-9048-4aba-80e0-18876ce44836"
   },
   "players_note": "Seating: White player (navy, props_jacket_a) behind rank 1 at (0.0208, 0.0788) facing -y, centred on the board centre x directly opposite the Black player; Black player (terracotta, props_jacket_b) behind rank 8 at (0.0208, -0.485) facing +y, so the two players face each other squarely across the board (both 0.282 m from the board centre); the SO-101 and the camera stand sit on the left green mat beside the board, level with the board centre; chess clock centred on the h-file edge at (0.193, -0.2031), long axis along y, dials facing +x",
   "board_coords_twin_id": "a4c23942-3315-4189-8124-62add5c94ae1",

@@ -41,7 +41,6 @@ DEFAULT_OVERLAY = ROOT / "artifacts" / "live_vision_overlay.png"
 OFF_BOARD_SPOT_MM = (300.0, -40.0)
 # Piece heights (m) from make_assets.py, for carrying a piece just under the jaws.
 PIECE_HEIGHT_M = {"king": 0.042, "queen": 0.040, "rook": 0.034, "bishop": 0.036, "knight": 0.034, "pawn": 0.0283}
-KIND_NAME = {"k": "king", "q": "queen", "r": "rook", "b": "bishop", "n": "knight", "p": "pawn"}
 sys.path.insert(0, str(ROOT / "src"))
 
 import chess
@@ -51,7 +50,17 @@ from chess_arm.controller import ClosedLoopController
 from chess_arm.engine import ChessEngine
 from chess_arm.hud import format_hud, render_overlay, to_ascii, write_overlay
 from chess_arm.presets import PRESET_NAMES, PresetError, choose_preset
-from chess_arm.sabotage import color_map
+from chess_arm.sabotage import (
+    DISPLACED_PIECE,
+    EXTRA_PIECE,
+    KIND_NAME,
+    ILLEGAL_MOVE,
+    LEGAL_MOVE,
+    STOLEN_PIECE,
+    SWAPPED_PIECES,
+    UNEXPLAINED,
+    color_map,
+)
 from chess_arm.watch import BoardWatcher, StopFlag, sync_tracked_positions
 from chess_arm.kinematics import E4_HOVER_60_MM_DEG, PARKED_POSE_DEG, forward_grasp, solve_ik
 from chess_arm.metrics import TrialMetrics
@@ -296,8 +305,15 @@ def swap_pieces(assist: SimGraspAssist, geometry, first: str, second: str) -> No
     time.sleep(PIECE_SETTLE_S)
 
 
-def add_spare_to_square(assist: SimGraspAssist, trays: TrayState, scene: dict, geometry, square: str) -> None:
-    """``add <sq>``: sneak the spare pawn onto an empty square, keeping the tray books in step.
+def add_spare_to_square(
+    assist: SimGraspAssist,
+    trays: TrayState,
+    scene: dict,
+    geometry,
+    square: str,
+    color: str | None = None,
+) -> None:
+    """``add <sq> [white|black]``: sneak a spare pawn onto an empty square, keeping the tray books in step.
 
     The spare is a single piece that moves around: it starts in its tray slot,
     a recovery or this command puts it on the board, and the arm lifts a
@@ -313,22 +329,34 @@ def add_spare_to_square(assist: SimGraspAssist, trays: TrayState, scene: dict, g
     if occupant is not None:
         held = twin_names(scene).get(occupant, "piece")
         raise ValueError(f"{square} already holds a {held}; pick an empty square")
-    spare = spares[0]
-    twin_id = spare["twin_id"]
-    sx, sy = assist.positions.get(twin_id, (spare["x_mm"], spare["y_mm"]))
-    if assist.on_board(sx, sy):
-        where = geometry.mm_to_square(sx, sy) or "the board"
+    if color is not None:
+        spares = [spare for spare in spares if spare["color"] == color]
+        if not spares:
+            raise ValueError(f"there is no {color} spare pawn")
+
+    def off_board(spare: dict) -> bool:
+        sx, sy = assist.positions.get(spare["twin_id"], (spare["x_mm"], spare["y_mm"]))
+        return not assist.on_board(sx, sy)
+
+    free = [spare for spare in spares if off_board(spare)]
+    if not free:
+        where = []
+        for spare in spares:
+            sx, sy = assist.positions.get(spare["twin_id"], (spare["x_mm"], spare["y_mm"]))
+            where.append(f"{spare['color']} on {geometry.mm_to_square(sx, sy) or 'the board'}")
         raise ValueError(
-            f"the spare {spare['color']} pawn is already on the board ({where}), "
-            "e.g. it filled in for a removed piece; type 'reset' to put it back in its tray"
+            f"the spare pawn is already on the board ({', '.join(where)}), e.g. it "
+            "filled in for a removed piece; type 'reset' to put it back in its tray"
         )
-    if trays.take_spare(spare["color"], spare["kind"]) is None:
+    spare = free[0]
+    twin_id = spare["twin_id"]
+    if trays.take_spare(spare["color"], spare["kind"], prefer_set_aside=False) is None:
         raise ValueError("the spare pawn is not available in the tray; type 'reset'")
     assist.move(twin_id, x_mm, y_mm)
 
 
 def run_demo_sequence(controller: ClosedLoopController, assist: SimGraspAssist, scene: dict, geometry) -> dict:
-    """reset -> verify start -> legal e2e4 -> illegal e4c4 -> displaced king -> stolen pawn."""
+    """reset -> verify start -> legal e2e4 -> illegal e4c4 -> illegal capture -> displaced king -> stolen pawn."""
     engine = controller.engine
     results: dict = {}
     reset_scene_pieces(assist, scene, geometry)
@@ -372,7 +400,24 @@ def run_demo_sequence(controller: ClosedLoopController, assist: SimGraspAssist, 
     results["illegal"] = controller.settle_human_turn()
     report_turn("illegal e4c4", before, results["illegal"], controller, DEFAULT_OVERLAY)
 
-    king = chess.square_name(engine.board.king(chess.BLACK))
+    # The pawn takes a black piece it could never reach; the arm puts the pawn
+    # back, then returns the captured piece from the spare tray.
+    legal = {move.uci() for move in engine.board.legal_moves}
+    victims = [
+        chess.square_name(sq)
+        for sq, piece in engine.board.piece_map().items()
+        if piece.color == chess.BLACK
+        and piece.piece_type != chess.KING
+        and f"e4{chess.square_name(sq)}" not in legal
+    ]
+    if victims:
+        victim = sorted(victims, key=lambda sq: (sq[1], sq[0]))[0]
+        move_piece(assist, scene, geometry, "e4", victim, trays=controller.trays)
+        before = engine.board.copy()
+        results["illegal_capture"] = controller.settle_human_turn()
+        report_turn(f"illegal capture e4x{victim}", before, results["illegal_capture"], controller, DEFAULT_OVERLAY)
+
+    king =chess.square_name(engine.board.king(chess.BLACK))
     kx, ky, _z = geometry.square_center_mm(king)
     # Nudge the king 12 mm toward rank 9, past the back edge of e8. Nudging it
     # sideways makes the tall king's cross spill into f8 or d8; this way it stays on
@@ -422,8 +467,11 @@ def live_demo(backend: CyberwaveRobotBackend, scene: dict) -> int:
     geometry, assist, _engine, metrics, controller = _setup_live_session(backend, scene)
     print("live demo, MQTT on port 8883, simulation will be stopped on exit")
     results = run_demo_sequence(controller, assist, scene, geometry)
+    for key, expected in DEMO_RULINGS.items():
+        if key in results:
+            score_turn(metrics, expected, results[key].kind)
     print(metrics.to_markdown())
-    keys = ("legal", "illegal", "displaced", "stolen")
+    keys = ("legal", "illegal", "illegal_capture", "displaced", "stolen")
     return 0 if all(key in results and results[key].ok for key in keys) else 1
 
 
@@ -474,7 +522,6 @@ def perform_preset(name: str, assist: SimGraspAssist, controller: ClosedLoopCont
         if not assist.on_board(*assist.positions.get(info["twin_id"], (info["x_mm"], info["y_mm"])))
     )
     preset = choose_preset(name, controller.engine.board, controller.planner.square_is_reachable, spare_colors)
-    print(f"cheat '{name}': {preset.description}")
 
     def twin_on(square: str) -> str:
         x_mm, y_mm, _z = geometry.square_center_mm(square)
@@ -491,6 +538,10 @@ def perform_preset(name: str, assist: SimGraspAssist, controller: ClosedLoopCont
         remove_piece(assist, twin_on(preset.squares[0]))
     elif preset.action == "swap":
         swap_pieces(assist, geometry, *preset.squares)
+    elif preset.action == "move2":
+        first, second = preset.squares[:2], preset.squares[2:]
+        move_piece(assist, scene, geometry, *first, trays=controller.trays)
+        move_piece(assist, scene, geometry, *second, trays=controller.trays)
     return f"{name}: {preset.description}"
 
 
@@ -557,7 +608,8 @@ HELP = """commands:
                     illegal the arm can put it back
   nudge <sq>        push a piece off its square centre, e.g. nudge e8
   remove <sq>       take a piece off the board, e.g. remove e4
-  add <sq>          sneak the spare pawn onto an empty square, e.g. add d4
+  add <sq> [colour] sneak a spare pawn onto an empty square, e.g. add d4
+                    or add d4 black (white is used first)
   watch             keep watching the camera and react on its own
                     (Ctrl+C returns here)
   board             print the current board
@@ -567,8 +619,51 @@ HELP = """commands:
 one-word cheats (squares picked from the current position):
   illegal           a pawn of the side to move jumps sideways or diagonally
   phantom           the spare pawn appears on an empty centre square
-  theft             a piece vanishes; the arm brings the spare (or halts)
-  swap              a white and a black piece trade squares"""
+  theft             a piece vanishes; the arm brings a spare of its colour
+                    and kind (or halts)
+  swap              a white and a black piece trade squares
+  double            two pieces jump illegally at once; the arm puts
+                    the whole position back"""
+
+
+PRESET_RULINGS = {
+    "illegal": ILLEGAL_MOVE,
+    "phantom": EXTRA_PIECE,
+    "theft": STOLEN_PIECE,
+    "swap": SWAPPED_PIECES,
+    "double": UNEXPLAINED,
+}
+DEMO_RULINGS = {
+    "legal": LEGAL_MOVE,
+    "illegal": ILLEGAL_MOVE,
+    "illegal_capture": ILLEGAL_MOVE,
+    "displaced": DISPLACED_PIECE,
+    "stolen": STOLEN_PIECE,
+}
+COMMAND_RULINGS = {"nudge": DISPLACED_PIECE, "remove": STOLEN_PIECE, "add": EXTRA_PIECE}
+
+
+def expected_ruling(command: str, parts: list[str], board: chess.Board) -> str | None:
+    """The ruling a typed command should get, or None when it is unknown (Enter)."""
+    if command in PRESET_RULINGS and len(parts) == 1:
+        return PRESET_RULINGS[command]
+    if command in COMMAND_RULINGS:
+        return COMMAND_RULINGS[command]
+    if command == "move" and len(parts) == 3:
+        uci = parts[1] + parts[2]
+        candidates = [uci, uci + "q"]
+        legal = {move.uci() for move in board.legal_moves}
+        return LEGAL_MOVE if any(c in legal for c in candidates) else ILLEGAL_MOVE
+    return None
+
+
+def score_turn(metrics: TrialMetrics, expected: str | None, detected: str) -> None:
+    """Count the ruling against what the command did: cheats in the detection score."""
+    if expected is None:
+        return
+    metrics.record_classification(expected, detected)
+    if expected != LEGAL_MOVE:
+        metrics.record_cheat(expected, detected)
 
 
 def live_interactive(
@@ -640,9 +735,12 @@ def live_interactive(
             elif command == "remove" and len(parts) == 2:
                 remove_piece(assist, twin_on(parts[1]))
                 label = f"remove {parts[1]}"
-            elif command == "add" and len(parts) == 2:
-                add_spare_to_square(assist, controller.trays, scene, geometry, parts[1])
-                label = f"add {parts[1]}"
+            elif command == "add" and len(parts) in (2, 3):
+                if len(parts) == 3 and parts[2] not in ("white", "black"):
+                    raise ValueError("add takes a square and optionally white or black, e.g. add d4 black")
+                color = parts[2] if len(parts) == 3 else None
+                add_spare_to_square(assist, controller.trays, scene, geometry, parts[1], color)
+                label = " ".join(["add"] + parts[1:])
             elif not parts:
                 turn += 1
                 label = f"viewer turn {turn}"
@@ -656,7 +754,9 @@ def live_interactive(
             continue
 
         before = engine.board.copy()
+        expected = expected_ruling(command, parts, before)
         result = controller.settle_human_turn()
+        score_turn(metrics, expected, result.kind)
         report_turn(label, before, result, controller, overlay_path)
 
     print(metrics.to_markdown())

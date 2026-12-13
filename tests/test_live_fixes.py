@@ -47,8 +47,6 @@ class _World:
 
 def _session():
     geometry = geometry_from_scene(SCENE)
-    probe = SimGraspAssist(None, {}, on_board=lambda x, y: True, board_z_m=0, table_z_m=0)
-    del probe
     stub = types.SimpleNamespace(client=None)
     assist = live.build_grasp_assist(stub, SCENE, geometry)
     world = _World(assist.positions)
@@ -330,6 +328,32 @@ def test_carried_piece_follows_the_measured_gripper_between_waypoints(monkeypatc
     backend.grasp_assist = spy
     backend.execute(_pick_trajectory())
     assert spy.follows and all(set(f) >= set("123456") for f in spy.follows)
+
+
+class _RidingSpy(_SpyAssist):
+    """Like the real assist: after the lift waypoint the piece follows the measured tip."""
+
+    tip_locator = staticmethod(lambda joints: (0.0, 0.0))
+
+    def __init__(self, backend, arm):
+        super().__init__(backend, arm)
+        self._riding = False
+
+    def on_event(self, event, x_mm, y_mm):
+        super().on_event(event, x_mm, y_mm)
+        self._riding = event == "carry" or (self._riding and event != "release")
+
+
+def test_carry_waypoints_after_the_lift_do_not_stop_the_arm(monkeypatch):
+    backend, arm = _backend(monkeypatch)
+    spy = _RidingSpy(backend, arm)
+    backend.grasp_assist = spy
+    backend.execute(_pick_trajectory())
+    # Only the lift waits and fires; mid-transit and hover just follow the tip.
+    assert [event for event, _err in spy.events] == ["grasp", "carry", "release", "clear"]
+    waited = [label for label, _ok in backend.arrival_log]
+    assert "mid" not in waited and "carry" not in waited and "lift" in waited
+    assert spy.follows
 
 
 def test_assist_follow_puts_the_piece_under_the_locator_position_above_the_table():

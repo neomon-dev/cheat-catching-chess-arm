@@ -90,15 +90,18 @@ def test_watch_plays_a_legal_move_and_follows_the_game():
 
 def test_watch_does_not_loop_on_a_change_it_could_not_fix():
     cell = _cell()
-    # Two pieces vanish and one appears: unexplained, no motion.
+    # Two pieces vanish and one appears. The arm puts the stray piece into one
+    # hole, then halts: no spare rook. The partly fixed board is refereed once
+    # more, halts again, and the watcher then leaves it alone.
     def mess():
         cell.robot.steal("e2")
         cell.robot.steal("h1")
         cell.robot.add("a5", "white")
 
-    watcher, handled = _scripted_watcher(cell, [mess] + [None] * 6)
-    watcher.run(max_polls=7)
-    assert len(handled) == 1 and handled[0].kind == "unexplained" and not handled[0].ok
+    watcher, handled = _scripted_watcher(cell, [mess] + [None] * 8)
+    watcher.run(max_polls=9)
+    assert handled[0].kind == "unexplained" and not handled[0].ok
+    assert len(handled) <= 2 and not any(result.ok for result in handled)
 
 
 def test_watch_stops_on_the_flag_between_polls():
@@ -282,3 +285,16 @@ def test_overlay_renders_a_banner_and_writes_a_png(tmp_path, cheat, banner_red):
     loaded = cv2.imread(str(path))
     assert loaded is not None and loaded.shape == image.shape
     assert not (tmp_path / "overlay.tmp.png").exists()
+
+
+def test_double_cheat_is_undone_as_one_position_restore():
+    from chess_arm.presets import choose_preset
+
+    cell = _cell()
+    preset = choose_preset("double", cell.engine.board)
+    assert preset.action == "move2" and len(set(preset.squares)) == 4
+    cell.robot.relocate(*preset.squares[:2])
+    cell.robot.relocate(*preset.squares[2:])
+    result = cell.controller.settle_human_turn()
+    assert result.kind == "unexplained" and result.ok, result.trace
+    assert cell.controller.settle_human_turn().kind == "no_change"

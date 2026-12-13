@@ -144,7 +144,7 @@ def test_add_spare_flow_tracks_the_tray_books():
 
     live.add_spare_to_square(assist, trays, scene, geometry, "h6")
     assert assist.moves[-1][0] == "spare" and not spare.available
-    with pytest.raises(ValueError, match=r"already on the board \(h6\)"):
+    with pytest.raises(ValueError, match=r"already on the board \(white on h6\)"):
         live.add_spare_to_square(assist, trays, scene, geometry, "c3")
     # The controller confiscates it into a graveyard slot and restocks it there.
     slot = trays.take_graveyard()
@@ -154,3 +154,24 @@ def test_add_spare_flow_tracks_the_tray_books():
     assert assist.moves[-1][0] == "spare"
     trays.reset()  # the interactive 'reset' command
     assert spare.available and spare.point == spare.home
+
+
+def test_add_picks_the_spare_of_the_asked_colour_and_white_first_otherwise():
+    pytest.importorskip("cv2")
+    live = _live_module()
+    geometry = BoardGeometry(origin_z_mm=4.0, grasp_z_mm=19.0, transit_z_mm=79.0)
+    scene = {
+        "spare_twin_ids": {
+            "w": {"twin_id": "white_spare", "color": "white", "kind": "p", "x_mm": -300.0, "y_mm": -119.1},
+            "b": {"twin_id": "black_spare", "color": "black", "kind": "p", "x_mm": -300.0, "y_mm": -93.1},
+        }
+    }
+    trays = TrayState.build(geometry)
+    white, black = trays.stock("white", "p"), trays.stock("black", "p")
+    assist = _FakeAssist({"white_spare": (-300.0, -119.1), "black_spare": (-300.0, -93.1)})
+    live.add_spare_to_square(assist, trays, scene, geometry, "d4", "black")
+    assert assist.moves[-1][0] == "black_spare" and not black.available and white.available
+    live.add_spare_to_square(assist, trays, scene, geometry, "c3")
+    assert assist.moves[-1][0] == "white_spare" and not white.available
+    with pytest.raises(ValueError, match="black on d4"):
+        live.add_spare_to_square(assist, trays, scene, geometry, "f3", "black")

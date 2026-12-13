@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import chess
+import pytest
 
 from chess_arm.controller import DEFAULT_FEN, build_offline_cell
 from chess_arm.metrics import TrialMetrics
@@ -179,3 +180,32 @@ def test_extra_piece_on_an_empty_square_is_removed_to_the_tray():
     assert "extra white piece placed on d4" in result.trace[0]
     assert cell.robot.piece_on("d4") is None
     assert cell.robot.alerts[-1]["name"] == "Extra piece placed on d4"
+
+
+MULTI_FEN = "4k2r/4p3/8/8/8/8/4P3/4K2R w - - 0 1"
+
+
+@pytest.mark.parametrize(
+    "cheat",
+    [
+        lambda r: (r.relocate("e2", "d3"), r.relocate("h1", "f3")),
+        lambda r: (r.relocate("e2", "d4"), r.steal("e7")),
+        lambda r: (r.add("c5", "black"), r.relocate("e1", "d1")),
+    ],
+    ids=["two-illegal-moves", "move-and-theft", "phantom-and-move"],
+)
+def test_several_changes_at_once_are_put_back(cheat):
+    cell = build_offline_cell(MULTI_FEN, depth=2, seed=3)
+    cheat(cell.robot)
+    result = cell.controller.settle_human_turn()
+    assert result.kind == "unexplained" and result.ok, result.trace
+    assert "cheating_detected" in result.alert_types
+    assert cell.controller.settle_human_turn().kind == "no_change"
+
+
+def test_too_many_changes_halt_for_a_human():
+    cell = build_offline_cell("r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w - - 0 1", depth=1, seed=3)
+    for file in "abcdefg":
+        cell.robot.relocate(f"{file}2", f"{file}5")
+    result = cell.controller.settle_human_turn()
+    assert not result.ok and any("halting for a human" in line for line in result.trace)

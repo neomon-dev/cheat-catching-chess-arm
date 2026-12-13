@@ -205,13 +205,14 @@ class TrayState:
         self.spares.append(spare)
         return spare
 
-    def take_spare(self, color: str, kind: str) -> Spare | None:
+    def take_spare(self, color: str, kind: str, *, prefer_set_aside: bool = True) -> Spare | None:
         """Mark a spare as deployed (it is leaving its slot for the board).
 
-        A set-aside captured piece of the right kind is used first: it is the
-        real piece that left the board, so putting it back keeps the meshes right.
+        By default a set-aside captured piece of the right kind is used first:
+        it is the real piece that left the board, so putting it back keeps the
+        meshes right. A person sneaking a stocked spare on passes False.
         """
-        ordered = sorted(self.spares, key=lambda spare: not spare.set_aside)
+        ordered = sorted(self.spares, key=lambda spare: spare.set_aside != prefer_set_aside)
         for spare in ordered:
             if spare.available and spare.color == color and spare.kind == kind:
                 spare.available = False

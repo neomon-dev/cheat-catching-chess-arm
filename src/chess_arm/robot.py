@@ -450,7 +450,7 @@ class CyberwaveRobotBackend:
         max_step_deg: float = MAX_STEP_DEG,
         arrival_tolerance_deg: float = 4.0,
         arrival_timeout_s: float = 3.0,
-        follow_every: int = 3,
+        follow_every: int = 1,
     ) -> None:
         if runtime_mode not in ("simulation", "sim", "mujoco", "playground", "live", "real-world"):
             raise ValueError(f"unsupported runtime mode {runtime_mode!r}")
@@ -705,7 +705,12 @@ class CyberwaveRobotBackend:
                     arrived = self.wait_for_arrival(commanded)
                     self.arrival_log.append((pose.label, arrived))
                     self._require_encoders(commanded)
-                if pose.event is not None:
+                if pose.event == CARRY_EVENT and self._carry_follows(assist):
+                    # The piece already rides under the measured gripper, so a
+                    # later carry waypoint needs no stop: waiting here halted
+                    # the arm mid-air and made the transfer stop-and-go.
+                    self._follow_carried(assist)
+                elif pose.event is not None:
                     # Wait for the arm itself, not the command: the teleport must
                     # land where the gripper actually is.
                     arrived = self.wait_for_arrival(commanded)
@@ -726,6 +731,16 @@ class CyberwaveRobotBackend:
             if self.park_before_capture:
                 self.park()
             assist.settle_recent()
+
+    @staticmethod
+    def _carry_follows(assist: Any) -> bool:
+        """True once a lifted piece tracks the measured gripper (after the lift waypoint)."""
+        return (
+            assist is not None
+            and getattr(assist, "held", None) is not None
+            and bool(getattr(assist, "_riding", False))
+            and getattr(assist, "tip_locator", None) is not None
+        )
 
     def _follow_carried(self, assist: Any) -> None:
         """Keep a carried piece under the measured gripper; never fails the move."""

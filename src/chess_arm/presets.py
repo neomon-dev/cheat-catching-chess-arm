@@ -1,4 +1,4 @@
-"""One-word cheats for interactive mode: illegal, phantom, theft, swap.
+"""One-word cheats for interactive mode: illegal, phantom, theft, swap, double.
 
 Each function looks at the engine position and picks squares that make a
 clean example of that cheat and that the arm can reach to undo it. They
@@ -13,9 +13,9 @@ from typing import Callable
 
 import chess
 
-from chess_arm.sabotage import ILLEGAL_MOVE, SWAPPED_PIECES, classify, observation_from_board
+from chess_arm.sabotage import ILLEGAL_MOVE, SWAPPED_PIECES, UNEXPLAINED, classify, observation_from_board
 
-PRESET_NAMES = ("illegal", "phantom", "theft", "swap")
+PRESET_NAMES = ("illegal", "phantom", "theft", "swap", "double")
 CENTRE_SQUARES = ("d4", "e4", "d5", "e5", "c4", "f4", "c5", "f5", "d3", "e3", "d6", "e6", "c3", "f3", "c6", "f6")
 
 
@@ -26,7 +26,7 @@ class PresetError(ValueError):
 @dataclass(frozen=True)
 class Preset:
     name: str
-    action: str  # "move", "add", "remove" or "swap"
+    action: str  # "move", "move2", "add", "remove" or "swap"
     squares: tuple[str, ...]
     description: str
 
@@ -46,10 +46,10 @@ def _name(board: chess.Board, square: str) -> str:
     return f"{color} {chess.piece_name(piece.piece_type)}"
 
 
-def choose_illegal(board: chess.Board, reachable: Reachable = _always) -> Preset:
-    """A piece of the side to move jumps to an empty square no legal move reaches.
+def _illegal_jumps(board: chess.Board, reachable: Reachable):
+    """Every (source, dest) where a piece of the side to move jumps illegally onto an empty square.
 
-    Pawns go first, sideways or diagonally onto an empty square.
+    Pawns first, sideways or diagonally; kings never move.
     """
     side = board.turn
     pieces = sorted(
@@ -73,9 +73,36 @@ def choose_illegal(board: chess.Board, reachable: Reachable = _always) -> Preset
             piece = trial.remove_piece_at(source)
             trial.set_piece_at(dest, piece)
             if classify(board, observation_from_board(trial)).kind == ILLEGAL_MOVE:
-                src, dst = chess.square_name(source), chess.square_name(dest)
-                return Preset("illegal", "move", (src, dst), f"{_name(board, src)} jumps {src} -> {dst}")
+                yield chess.square_name(source), chess.square_name(dest)
+
+
+def choose_illegal(board: chess.Board, reachable: Reachable = _always) -> Preset:
+    """A piece of the side to move jumps to an empty square no legal move reaches."""
+    for src, dst in _illegal_jumps(board, reachable):
+        return Preset("illegal", "move", (src, dst), f"{_name(board, src)} jumps {src} -> {dst}")
     raise PresetError("no piece of the side to move has an illegal, reachable empty square next to it")
+
+
+def choose_double(board: chess.Board, reachable: Reachable = _always) -> Preset:
+    """Two pieces of the side to move jump illegally at once: several changes in one turn."""
+    jumps = list(_illegal_jumps(board, reachable))
+    for i, (src_a, dst_a) in enumerate(jumps):
+        for src_b, dst_b in jumps[i + 1:]:
+            if len({src_a, dst_a, src_b, dst_b}) < 4:
+                continue
+            trial = board.copy(stack=False)
+            for src, dst in ((src_a, dst_a), (src_b, dst_b)):
+                piece = trial.remove_piece_at(chess.parse_square(src))
+                trial.set_piece_at(chess.parse_square(dst), piece)
+            if classify(board, observation_from_board(trial)).kind == UNEXPLAINED:
+                return Preset(
+                    "double",
+                    "move2",
+                    (src_a, dst_a, src_b, dst_b),
+                    f"{_name(board, src_a)} jumps {src_a} -> {dst_a} and "
+                    f"{_name(board, src_b)} jumps {src_b} -> {dst_b} at once",
+                )
+    raise PresetError("the side to move needs two pieces besides the king for a double cheat")
 
 
 def choose_phantom(board: chess.Board, reachable: Reachable = _always) -> Preset:
@@ -146,4 +173,6 @@ def choose_preset(
         return choose_theft(board, reachable, spare_colors)
     if name == "swap":
         return choose_swap(board, reachable)
+    if name == "double":
+        return choose_double(board, reachable)
     raise PresetError(f"unknown preset {name!r}; use one of {', '.join(PRESET_NAMES)}")
