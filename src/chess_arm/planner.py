@@ -132,6 +132,9 @@ class Spare:
     # Where the spare was stocked. ``point`` follows the piece (it moves when
     # a confiscated spare lands in the graveyard); ``home`` is where it starts.
     home: tuple[float, float, float] | None = None
+    # A captured piece a person set down in a tray slot, not a stocked spare.
+    # It can be put back on the board, and it is forgotten on reset.
+    set_aside: bool = False
 
 
 @dataclass
@@ -182,18 +185,34 @@ class TrayState:
         self._grave_index += 1
         return slot
 
+    def free_spare_points(self) -> list[tuple[float, float, float]]:
+        """Spare-tray slots no booked piece is standing in."""
+        taken = {spare.point for spare in self.spares if spare.available}
+        taken |= {spare.home for spare in self.spares if spare.home is not None and not spare.set_aside}
+        return [point for point in self.spare_points if point not in taken]
+
     def stock(self, color: str, kind: str) -> Spare:
-        for point in self.spare_points:
-            if any(spare.point == point for spare in self.spares):
-                continue
-            spare = Spare(color=color, kind=kind, point=point, available=True, home=point)
-            self.spares.append(spare)
-            return spare
-        raise TrayEmptyError("no free spare slot left to stock")
+        free = self.free_spare_points()
+        if not free:
+            raise TrayEmptyError("no free spare slot left to stock")
+        spare = Spare(color=color, kind=kind, point=free[0], available=True, home=free[0])
+        self.spares.append(spare)
+        return spare
+
+    def set_aside(self, color: str, kind: str, point: tuple[float, float, float]) -> Spare:
+        """Book a captured piece that was set down at ``point`` (a free spare slot)."""
+        spare = Spare(color=color, kind=kind, point=point, available=True, home=point, set_aside=True)
+        self.spares.append(spare)
+        return spare
 
     def take_spare(self, color: str, kind: str) -> Spare | None:
-        """Mark a spare as deployed (it is leaving its slot for the board)."""
-        for spare in self.spares:
+        """Mark a spare as deployed (it is leaving its slot for the board).
+
+        A set-aside captured piece of the right kind is used first: it is the
+        real piece that left the board, so putting it back keeps the meshes right.
+        """
+        ordered = sorted(self.spares, key=lambda spare: not spare.set_aside)
+        for spare in ordered:
             if spare.available and spare.color == color and spare.kind == kind:
                 spare.available = False
                 return spare
@@ -223,6 +242,7 @@ class TrayState:
     def reset(self) -> None:
         """Back to the stocked layout: empty graveyard, every spare at its home slot."""
         self._grave_index = 0
+        self.spares = [spare for spare in self.spares if not spare.set_aside]
         for spare in self.spares:
             spare.available = True
             if spare.home is not None:

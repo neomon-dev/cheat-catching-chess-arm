@@ -36,8 +36,10 @@ from chess_arm.sabotage import (
     ILLEGAL_MOVE,
     LEGAL_MOVE,
     NO_CHANGE,
+    KIND_NAME,
     STOLEN_PIECE,
     SWAPPED_PIECES,
+    MissingPiece,
     Verdict,
     classify,
 )
@@ -246,16 +248,25 @@ class ClosedLoopController:
             trace.append(f"restore plan failed: {exc}")
             self.metrics.record_recovery(False)
             return False, 0
+        # After an illegal capture the captured square stays empty until its
+        # piece comes back, so the first second look expects it empty.
+        expected = self.engine.board.copy()
+        captured = verdict.captured
+        if captured is not None:
+            expected.remove_piece_at(chess.parse_square(captured.square))
         ok, retries = self._execute_verified(
             trajectory,
-            self.engine.board.copy(),
+            expected,
             [source],
             trace,
             alert_types,
             what="restore",
         )
-        self.metrics.record_recovery(ok)
-        return ok, retries
+        if not ok or captured is None:
+            self.metrics.record_recovery(ok)
+            return ok, retries
+        ok, more = self._return_piece(captured, trace, alert_types, why="captured")
+        return ok, retries + more
 
     def _unswap(
         self,
@@ -397,46 +408,62 @@ class ClosedLoopController:
     ) -> tuple[bool, int]:
         retries = 0
         for missing in verdict.missing:
-            spare = self.trays.take_spare(missing.color, missing.kind)
-            if spare is None:
-                trace.append(
-                    f"spare tray has no {missing.color} {missing.kind}; "
-                    "halting for human approval"
-                )
-                self.metrics.record_recovery(False)
-                return False, retries
-            present = getattr(self.robot, "piece_at", lambda _x, _y: None)(spare.point[0], spare.point[1])
-            if present is False:
-                spare.available = True
-                trace.append(
-                    f"no {missing.color} {missing.kind} at the spare slot "
-                    f"({spare.point[0]:.1f}, {spare.point[1]:.1f}); halting for human approval"
-                )
-                self.metrics.record_recovery(False)
-                return False, retries
-            try:
-                trajectory = self.planner.plan_pick_place(
-                    spare.point,
-                    self.geometry.grasp_mm(missing.square),
-                    f"recover {missing.color} {missing.kind} onto {missing.square}",
-                )
-            except (UnreachableError, JointLimitError, TrayEmptyError) as exc:
-                trace.append(f"recovery plan failed: {exc}")
-                self.metrics.record_recovery(False)
-                return False, retries
-            ok, attempt_retries = self._execute_verified(
-                trajectory,
-                self.engine.board.copy(),
-                [missing.square],
-                trace,
-                alert_types,
-                what=f"recover {missing.square}",
-            )
+            ok, attempt_retries = self._return_piece(missing, trace, alert_types, why="missing")
             retries += attempt_retries
-            self.metrics.record_recovery(ok)
             if not ok:
                 return False, retries
         return True, retries
+
+    def _return_piece(
+        self,
+        missing: MissingPiece,
+        trace: list[str],
+        alert_types: list[str],
+        *,
+        why: str,
+    ) -> tuple[bool, int]:
+        """Bring a piece of ``missing``'s colour and kind from the trays onto its square."""
+        name = f"{missing.color} {KIND_NAME.get(missing.kind, missing.kind)}"
+        spare = self.trays.take_spare(missing.color, missing.kind)
+        if spare is None:
+            trace.append(
+                f"no {name} in the trays to put back on {missing.square}; "
+                f"halting for a human: put the {why} {name} back on {missing.square} by hand"
+            )
+            self.metrics.record_recovery(False)
+            return False, 0
+        present = getattr(self.robot, "piece_at", lambda _x, _y: None)(spare.point[0], spare.point[1])
+        if present is False:
+            spare.available = True
+            trace.append(
+                f"no {name} at the tray slot "
+                f"({spare.point[0]:.1f}, {spare.point[1]:.1f}); halting for human approval"
+            )
+            self.metrics.record_recovery(False)
+            return False, 0
+        source = "the captured piece" if spare.set_aside else "the spare"
+        trace.append(f"bringing {source} ({name}) back onto {missing.square}")
+        try:
+            trajectory = self.planner.plan_pick_place(
+                spare.point,
+                self.geometry.grasp_mm(missing.square),
+                f"recover {missing.color} {missing.kind} onto {missing.square}",
+            )
+        except (UnreachableError, JointLimitError, TrayEmptyError) as exc:
+            spare.available = True
+            trace.append(f"recovery plan failed: {exc}")
+            self.metrics.record_recovery(False)
+            return False, 0
+        ok, retries = self._execute_verified(
+            trajectory,
+            self.engine.board.copy(),
+            [missing.square],
+            trace,
+            alert_types,
+            what=f"recover {missing.square}",
+        )
+        self.metrics.record_recovery(ok)
+        return ok, retries
 
     def _execute_verified(
         self,

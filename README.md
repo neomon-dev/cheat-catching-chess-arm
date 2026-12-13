@@ -21,7 +21,7 @@ overhead camera -> board reader -> python-chess referee -> 6-DOF IK planner -> S
    | Ruling | What happened | What the arm does |
    |---|---|---|
    | LEGAL | a legal move | engine picks a reply, arm plays it |
-   | ILLEGAL | a piece moved where it can't go, or two pieces swapped squares | `cheating_detected` alert, pieces put back |
+   | ILLEGAL | a piece moved where it can't go (including an illegal capture), or two pieces swapped squares | `cheating_detected` alert, pieces put back, a captured piece returned to its square |
    | PHANTOM | a piece appeared from nowhere | alert, piece removed to the capture tray |
    | MISSING | a piece disappeared without a capture | `piece_missing` alert, a spare of the same colour brought in, or the arm stops and waits if there is none |
    | DISPLACED | a piece is pushed off its square centre | `piece_displaced` alert, piece re-centred |
@@ -161,7 +161,7 @@ tests/                      pytest suite, plus a saved MuJoCo overhead frame
 - The arm would spawn lying across the board, so its parked pose is saved before the simulation starts.
 - The camera can't tell piece types apart, so a promotion is assumed to be a queen, and swapping two pieces of the same colour is invisible to it. The `swap` cheat always swaps a white piece with a black one.
 - In simulation the gripper's grasp is backed up by moving the held piece twin along with the jaws; a 22 g piece in soft MuJoCo jaws isn't reliable enough on its own. The piece only moves once the arm's encoders show it has reached each grasp, carry and drop pose, and it then follows the measured gripper, so it never runs ahead of the jaws.
-- An illegal capture (for example `move e2 e7`) can't be undone: the arm can only put back pieces the camera still sees, and the captured piece is gone. Legal captures work normally.
+- An illegal capture (for example `move e2 e7`, a pawn taking the pawn in front of it) is undone in two steps: the arm puts the mover back, then brings the captured piece back to its square. The `move` command sets a captured piece down in a free spare-tray slot, where a player would put it and where the arm can reach it, so the arm returns the real piece. If the captured piece left the table and no spare of the same colour and kind is in the tray, the arm stops after the first step and asks for it to be put back by hand. Tested live with a captured pawn (`move e2 e7`) and a captured rook (`move e2 h8`).
 - `setup_scene.py` refuses to run if the scene already exists, so you don't end up with duplicate twins.
 
 Built for Cyberwave Builders Cohort 3.

@@ -99,6 +99,47 @@ def test_captures_in_a_row_never_stack_removed_pieces():
     assert len(spots) == 3
 
 
+def _live_trays(geometry):
+    trays = TrayState.build(geometry, so101_simulation_limits())
+    for info in SCENE.get("spare_twin_ids", {}).values():
+        trays.stock(info["color"], info["kind"])
+    return trays
+
+
+def test_capture_with_trays_sets_the_taken_piece_down_in_a_free_reachable_tray_slot():
+    geometry, assist, world = _session()
+    trays = _live_trays(geometry)
+    free_before = trays.free_spare_points()
+    live.move_piece(assist, SCENE, geometry, "e2", "e7", trays=trays)
+    victim = _twin("e7")
+    slot = free_before[0]
+    assert assist.positions[victim] == pytest.approx((slot[0], slot[1]))
+    booked = [spare for spare in trays.spares if spare.set_aside]
+    assert len(booked) == 1 and (booked[0].color, booked[0].kind) == ("black", "p")
+    assert slot not in trays.free_spare_points()
+    assert world.overlaps == []
+
+
+def test_captures_with_trays_use_different_slots_and_never_the_stocked_spare_slot():
+    geometry, assist, world = _session()
+    trays = _live_trays(geometry)
+    spare_home = trays.spares[0].home
+    live.move_piece(assist, SCENE, geometry, "e2", "e7", trays=trays)
+    live.move_piece(assist, SCENE, geometry, "e1", "e8", trays=trays)
+    first, second = assist.positions[_twin("e7")], assist.positions[_twin("e8")]
+    assert first != second
+    assert spare_home[:2] not in (first, second)
+    assert [(s.color, s.kind) for s in trays.spares if s.set_aside] == [("black", "p"), ("black", "k")]
+    assert world.overlaps == []
+    trays.reset()
+    assert not any(spare.set_aside for spare in trays.spares)
+
+
+def test_help_lines_stay_within_75_ascii_characters():
+    for line in live.HELP.splitlines():
+        assert len(line) <= 75 and line.isascii(), line
+
+
 def test_remove_uses_a_free_spot_each_time():
     geometry, assist, world = _session()
     first = live.remove_piece(assist, _twin("e2"))

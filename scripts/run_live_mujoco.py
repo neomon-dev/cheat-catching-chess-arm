@@ -219,15 +219,45 @@ def remove_piece(assist: SimGraspAssist, twin_id: str) -> tuple[float, float]:
     return spot
 
 
-def move_piece(assist: SimGraspAssist, scene: dict, geometry, source: str, dest: str) -> str:
+def set_captured_aside(assist: SimGraspAssist, scene: dict, trays: TrayState, twin_id: str) -> str | None:
+    """Stand a captured twin in a free spare-tray slot and book it there.
+
+    That is where a player would put a taken piece, and the arm can reach
+    it: if the capture turns out to be illegal, the arm puts this very
+    piece back. Returns the slot as text, or None when no slot is free.
+    """
+    info = next((i for i in scene["piece_twin_ids"].values() if i["twin_id"] == twin_id), None)
+    if info is None:
+        return None
+    color, kind_name = info["piece"].split("_", 1)
+    kind = {name: letter for letter, name in KIND_NAME.items()}.get(kind_name)
+    if kind is None:
+        return None
+    for point in trays.free_spare_points():
+        if occupant_of(assist, point[0], point[1], ignore=twin_id) is None:
+            assist.move(twin_id, point[0], point[1])
+            trays.set_aside(color, kind, point)
+            return f"({point[0]:.0f}, {point[1]:.0f})"
+    return None
+
+
+def move_piece(
+    assist: SimGraspAssist,
+    scene: dict,
+    geometry,
+    source: str,
+    dest: str,
+    trays: TrayState | None = None,
+) -> str:
     """The "move <from> <to>" cheat: reject a blocked target, take a captured piece off first.
 
     Two rigid bodies placed on the same spot make MuJoCo shove one of them
     sideways, which the camera then reads as a different move. So a piece
     is never put onto an occupied square: an own-colour (or the same)
     square is refused before anything moves, and a capture lifts the captured
-    twin to a free spot off the board and lets it settle before the mover
-    arrives.
+    twin off the board and lets it settle before the mover arrives. With
+    ``trays`` the captured twin goes to a free spare-tray slot the arm can
+    reach (see :func:`set_captured_aside`); otherwise to a spot beside the board.
     """
     colors, names = twin_colors(scene), twin_names(scene)
     sx, sy, _z = geometry.square_center_mm(source)
@@ -243,7 +273,8 @@ def move_piece(assist: SimGraspAssist, scene: dict, geometry, source: str, dest:
             raise ValueError(
                 f"{dest} already holds a {names.get(victim, 'piece')}; pick an empty square or use 'swap'"
             )
-        remove_piece(assist, victim)
+        if trays is None or set_captured_aside(assist, scene, trays, victim) is None:
+            remove_piece(assist, victim)
     assist.move(mover, dx, dy)
     return f"move {source} -> {dest}" + (" (capture)" if victim is not None else "")
 
@@ -453,7 +484,7 @@ def perform_preset(name: str, assist: SimGraspAssist, controller: ClosedLoopCont
         return twin_id
 
     if preset.action == "move":
-        move_piece(assist, scene, geometry, *preset.squares)
+        move_piece(assist, scene, geometry, *preset.squares, trays=controller.trays)
     elif preset.action == "add":
         add_spare_to_square(assist, controller.trays, scene, geometry, preset.squares[0])
     elif preset.action == "remove":
@@ -521,7 +552,9 @@ HELP = """commands:
                     referee the board now
   move <from> <to>  move a piece, e.g. move e2 e4 (legal) or move e4 c4
                     (illegal). Moving onto your own piece is refused;
-                    moving onto an enemy piece captures it
+                    moving onto an enemy piece captures it and sets
+                    it down in the spare tray, so if the capture was
+                    illegal the arm can put it back
   nudge <sq>        push a piece off its square centre, e.g. nudge e8
   remove <sq>       take a piece off the board, e.g. remove e4
   add <sq>          sneak the spare pawn onto an empty square, e.g. add d4
@@ -596,7 +629,7 @@ def live_interactive(
             if command in PRESET_NAMES and len(parts) == 1:
                 label = perform_preset(command, assist, controller, scene, geometry)
             elif command == "move" and len(parts) == 3:
-                label = move_piece(assist, scene, geometry, parts[1], parts[2])
+                label = move_piece(assist, scene, geometry, parts[1], parts[2], trays=controller.trays)
             elif command == "nudge" and len(parts) == 2:
                 kx, ky, _z = geometry.square_center_mm(parts[1])
                 mover = twin_on(parts[1])

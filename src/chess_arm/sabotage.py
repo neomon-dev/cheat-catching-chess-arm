@@ -75,6 +75,8 @@ class Verdict:
     displaced: list[DisplacedPiece] = field(default_factory=list)
     alert: dict[str, Any] | None = None
     color: str | None = None
+    # An illegal move that landed on an enemy piece: the piece it knocked off.
+    captured: MissingPiece | None = None
 
 
 def color_map(board: chess.Board) -> dict[str, str]:
@@ -171,34 +173,43 @@ def classify(
         kind = piece.symbol().lower() if piece is not None else "?"
         kind_name = KIND_NAME.get(kind, kind)
         side = "white" if board.turn == chess.WHITE else "black"
+        captured = _captured_piece(board, offending)
+        took = ""
+        put_back = ""
+        if captured is not None:
+            victim = f"{captured.color} {KIND_NAME.get(captured.kind, captured.kind)}"
+            took = f" (took the {victim})"
+            put_back = f" Then the {victim} goes back on {offending}."
         if color != side:
             return Verdict(
                 kind=ILLEGAL_MOVE,
-                detail=f"opponent piece moved: {color} piece {source} -> {offending} on {side}'s turn",
+                detail=f"opponent piece moved: {color} piece {source} -> {offending}{took} on {side}'s turn",
                 source_square=source,
                 offending_square=offending,
+                captured=captured,
                 alert=_alert(
                     "cheating_detected",
                     f"Opponent piece moved on {side}'s turn: {kind_name} {source} to {offending}",
                     (
                         f"It is {side}'s turn, but the {color} {kind_name} left {source} for "
-                        f"{offending}. Restoring it from {offending} to {source}."
+                        f"{offending}{took}. Restoring it from {offending} to {source}.{put_back}"
                     ),
                     "warning",
                 ),
             )
         return Verdict(
             kind=ILLEGAL_MOVE,
-            detail=f"illegal move: {color} piece {source} -> {offending}",
+            detail=f"illegal move: {color} piece {source} -> {offending}{took}",
             source_square=source,
             offending_square=offending,
+            captured=captured,
             alert=_alert(
                 "cheating_detected",
                 f"Cheating detected: {kind_name} {source} to {offending}",
                 (
                     f"Illegal move on {side}'s turn. The {color} {kind_name} left {source} "
-                    f"for {offending}, which is not a legal move. "
-                    f"Restoring it from {offending} to {source}."
+                    f"for {offending}{took}, which is not a legal move. "
+                    f"Restoring it from {offending} to {source}.{put_back}"
                 ),
                 "warning",
             ),
@@ -269,6 +280,18 @@ def classify(
             f"board change is not a legal move, a single-piece relocation, or a theft "
             f"(emptied={len(lost)}, filled={len(gained)}, recolored={len(flipped)})"
         ),
+    )
+
+
+def _captured_piece(board: chess.Board, square: str) -> MissingPiece | None:
+    """The piece the engine had on ``square`` before a mover landed there, if any."""
+    piece = board.piece_at(chess.parse_square(square))
+    if piece is None:
+        return None
+    return MissingPiece(
+        square=square,
+        color="white" if piece.color == chess.WHITE else "black",
+        kind=piece.symbol().lower(),
     )
 
 

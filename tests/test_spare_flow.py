@@ -49,6 +49,47 @@ def test_confiscated_spare_is_recovered_from_the_graveyard_slot_not_the_empty_sp
     assert not spare.available  # now deployed on e2
 
 
+CAPTURE_FEN = "4k2r/4p3/8/8/8/8/4P3/4K2R w - - 0 1"
+
+
+def test_illegal_capture_puts_the_mover_back_then_the_captured_piece_from_its_tray_slot():
+    cell = build_offline_cell(CAPTURE_FEN, depth=2, seed=3)
+    slot = cell.trays.free_spare_points()[0]
+    cell.trays.set_aside("black", "p", slot)
+    cell.robot.relocate("e2", "e7", set_aside=slot)
+    result = cell.controller.settle_human_turn()
+    assert result.kind == "illegal_move" and result.ok, result.trace
+    assert result.alert_types == ["cheating_detected"]
+    assert any("took the black pawn" in line for line in result.trace)
+    assert any("bringing the captured piece (black pawn) back onto e7" in line for line in result.trace)
+    assert cell.robot.piece_on("e2").color == "white"
+    assert cell.robot.piece_on("e7").color == "black"
+    assert not cell.robot.piece_at(slot[0], slot[1])  # the tray slot is empty again
+    # The stocked black spare was not used.
+    stocked = [s for s in cell.trays.spares if not s.set_aside and s.color == "black"]
+    assert stocked and all(s.available for s in stocked)
+
+
+def test_illegal_capture_falls_back_to_a_matching_spare_when_the_piece_left_the_table():
+    cell = build_offline_cell(CAPTURE_FEN, depth=2, seed=3)
+    cell.robot.relocate("e2", "e7")
+    result = cell.controller.settle_human_turn()
+    assert result.ok, result.trace
+    assert any("bringing the spare (black pawn) back onto e7" in line for line in result.trace)
+    assert cell.robot.piece_on("e7").color == "black"
+
+
+def test_illegal_capture_of_a_piece_with_no_replacement_halts_without_a_false_failure():
+    cell = build_offline_cell(CAPTURE_FEN, depth=2, seed=3)
+    # The trays hold pawns only, so a taken rook that left the table can't be replaced.
+    cell.robot.relocate("e2", "h8")
+    result = cell.controller.settle_human_turn()
+    assert result.kind == "illegal_move" and not result.ok
+    assert "manipulation_failed" not in result.alert_types
+    assert any("put the captured black rook back on h8 by hand" in line for line in result.trace)
+    assert cell.robot.piece_on("e2").color == "white"  # the mover itself was still put back
+
+
 def test_recovery_halts_instead_of_pantomiming_when_the_spare_slot_is_empty():
     cell = _cell()
     spare = cell.trays.find_spare("white", "p")

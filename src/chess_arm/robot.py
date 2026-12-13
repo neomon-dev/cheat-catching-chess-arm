@@ -144,13 +144,26 @@ class MockRobotBackend:
                 return piece
         return None
 
-    def relocate(self, source: str, dest: str) -> None:
-        """Human move on the physical board. An occupant of ``dest`` is removed."""
+    def relocate(
+        self,
+        source: str,
+        dest: str,
+        set_aside: tuple[float, float, float] | None = None,
+    ) -> None:
+        """Human move on the physical board. An occupant of ``dest`` is removed.
+
+        With ``set_aside`` the removed piece is stood at that table point (a
+        tray slot the arm can reach); otherwise it leaves the table.
+        """
         piece = self._require(source)
         occupant = self.piece_on(dest)
         if occupant is not None and occupant is not piece:
-            occupant.location = "stolen"
             occupant.square = None
+            if set_aside is None:
+                occupant.location = "stolen"
+            else:
+                occupant.location = "spare"
+                occupant.x_mm, occupant.y_mm = set_aside[0], set_aside[1]
         x_mm, y_mm, _z = self.geometry.square_center_mm(dest)
         piece.x_mm = x_mm
         piece.y_mm = y_mm
