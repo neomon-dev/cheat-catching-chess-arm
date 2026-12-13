@@ -161,7 +161,7 @@ tests/                      pytest suite, plus a saved MuJoCo overhead frame
 - The arm would spawn lying across the board, so its parked pose is saved before the simulation starts.
 - The camera can't tell piece types apart, so a promotion is assumed to be a queen, and swapping two pieces of the same colour is invisible to it. The `swap` cheat always swaps a white piece with a black one.
 - In simulation the gripper's grasp is backed up by moving the held piece twin along with the jaws; a 22 g piece in soft MuJoCo jaws isn't reliable enough on its own. The piece only moves once the arm's encoders show it has reached each grasp, carry and drop pose, and it then follows the measured gripper, so it never runs ahead of the jaws.
-- An illegal capture (for example \`move e2 e7\`) can't be undone: the arm can only put back pieces the camera still sees, and the captured piece is gone. Legal captures work normally.
+- An illegal capture (for example `move e2 e7`) can't be undone: the arm can only put back pieces the camera still sees, and the captured piece is gone. Legal captures work normally.
 - `setup_scene.py` refuses to run if the scene already exists, so you don't end up with duplicate twins.
 
 Built for Cyberwave Builders Cohort 3.
