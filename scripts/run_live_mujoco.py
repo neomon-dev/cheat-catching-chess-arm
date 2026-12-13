@@ -459,7 +459,10 @@ def _setup_live_session(backend: CyberwaveRobotBackend, scene: dict):
     engine = ChessEngine(scene.get("start_fen"), depth=8)
     metrics = TrialMetrics()
     planner = Planner(geometry, limits)
-    controller = ClosedLoopController(engine, backend, planner, trays, homography, metrics)
+    controller = ClosedLoopController(
+        engine, backend, planner, trays, homography, metrics,
+        on_step=lambda line: print(f"  {to_ascii(line)}", flush=True),
+    )
     return geometry, assist, engine, metrics, controller
 
 
@@ -856,8 +859,9 @@ def save_turn_frame(controller: ClosedLoopController, title: str, result) -> Pat
 
 def _print_turn(title: str, result, controller: ClosedLoopController | None = None) -> None:
     print(title)
-    for line in result.trace:
-        print(f"  {to_ascii(line)}")
+    if controller is None or controller.on_step is None:
+        for line in result.trace:
+            print(f"  {to_ascii(line)}")
     if controller is not None:
         try:
             path = save_turn_frame(controller, title, result)

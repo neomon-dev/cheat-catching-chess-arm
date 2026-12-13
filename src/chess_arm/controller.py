@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 import chess
 
@@ -76,6 +76,22 @@ class OfflineCell:
     controller: "ClosedLoopController"
 
 
+class _StepTrace(list):
+    """A trace list that also reports each line the moment it is added."""
+
+    def __init__(self, on_step: Callable[[str], None] | None) -> None:
+        super().__init__()
+        self._on_step = on_step
+
+    def append(self, line: str) -> None:  # type: ignore[override]
+        super().append(line)
+        if self._on_step is not None:
+            try:
+                self._on_step(line)
+            except Exception:
+                pass
+
+
 class ClosedLoopController:
     def __init__(
         self,
@@ -87,7 +103,11 @@ class ClosedLoopController:
         metrics: TrialMetrics | None = None,
         *,
         offset_threshold_mm: float = 6.0,
+        on_step: Callable[[str], None] | None = None,
     ) -> None:
+        # Called with each trace line as it happens, so a live run can show
+        # what the arm is about to do instead of only a summary afterwards.
+        self.on_step = on_step
         self.engine = engine
         self.robot = robot
         self.planner = planner
@@ -127,7 +147,8 @@ class ClosedLoopController:
             offset_threshold_mm=self.offset_threshold_mm,
         )
         self.turn_verdict = verdict
-        trace = [verdict.detail]
+        trace: list[str] = _StepTrace(self.on_step)
+        trace.append(verdict.detail)
         alert_types: list[str] = []
         if verdict.alert is not None:
             self._emit(verdict.alert, trace, alert_types)
@@ -189,7 +210,11 @@ class ClosedLoopController:
         if note:
             trace.append(note)
         reply_san = self.engine.board.san(reply)
-        trace.append(f"engine ({self.engine.backend}) reply {reply_san} ({reply.uci()})")
+        side = "white" if self.engine.board.turn else "black"
+        trace.append(
+            f"engine ({self.engine.backend}) reply {reply_san} ({reply.uci()}): "
+            f"the arm now plays {side}'s move"
+        )
         expected = self.engine.board.copy()
         expected.push(reply)
         ok, retries = self._execute_verified(

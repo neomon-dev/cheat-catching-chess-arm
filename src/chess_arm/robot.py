@@ -1098,11 +1098,10 @@ class SimGraspAssist:
     The teleports are timed so they never put a piece into, or leave it
     beside, a moving or closing gripper:
 
-    * ``grasp`` (jaws closed and dwelt): the piece is lifted out of the
-      scene to a parking bay on the table, off the board and out of the
-      overhead view, so the closed jaws cannot drag it, squeeze it out or
-      tip it as the arm lifts, and nothing is left behind on the source
-      square.
+    * ``grasp`` (jaws closed and dwelt): the piece is marked as held and
+      stays on its square; it is not parked anywhere else, so the viewer
+      never shows it lying on the table. The first carry waypoint, right
+      after the lift, picks it up from there.
     * ``carry`` (three sparse waypoints per transfer: above the source
       square right after the lift, the middle of the transit, and the
       hover above the destination): the held piece is stood upright just
@@ -1305,9 +1304,6 @@ class SimGraspAssist:
             self.held = self.nearest(x_mm, y_mm)
             self._riding = False
             self.log.append(f"grasp at ({x_mm:.1f}, {y_mm:.1f}) -> {self.held or 'nothing'}")
-            if self.held is not None:
-                bx, by = self.hold_bay_mm
-                self._teleport(self.held, bx, by, self.surface_z(bx, by))
         elif event == CARRY_EVENT and self.held is not None:
             self._carry(self.held, x_mm, y_mm)
         elif event == "release" and self.held is not None:

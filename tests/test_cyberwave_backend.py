@@ -402,13 +402,13 @@ def _assist(client):
     )
 
 
-def test_grasp_assist_parks_the_piece_at_grasp_and_places_it_only_once_the_arm_is_clear():
+def test_grasp_assist_keeps_the_piece_in_place_at_grasp_and_places_it_only_once_the_arm_is_clear():
     client = _FakeClient()
     assist = _assist(client)
     assist.on_event("grasp", 34.0, -141.0)
     assert assist.held == "pawn"
-    # Gripped: out of the scene on the table's parking bay, not left under the jaws.
-    assert [e for e in client.log if e[0] == "teleport"] == [("teleport", "pawn", 0.35, 0.15, 0.0018)]
+    # Gripped: it stays on its square, never parked lying on the table.
+    assert [e for e in client.log if e[0] == "teleport"] == []
     client.log.clear()
     assist.on_event("release", 33.3, -190.6)
     assert assist.held is None

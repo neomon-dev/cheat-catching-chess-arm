@@ -388,3 +388,20 @@ def test_tip_locator_agrees_with_the_planned_poses():
     assert checked >= 8
     verified = [p.label for p in traj.poses if p.verify]
     assert len(verified) == 2 and verified[0].endswith("descend") and verified[1].endswith("lower")
+
+
+def test_grasp_leaves_the_piece_on_its_square_until_the_lift():
+    geometry, assist, world = _session()
+    ex, ey, _z = geometry.square_center_mm("e2")
+    assist.on_event("grasp", ex, ey)
+    assert assist.held == _twin("e2")
+    assert world.log == []
+
+
+def test_controller_reports_each_step_as_it_happens():
+    from chess_arm.controller import _StepTrace
+
+    seen = []
+    trace = _StepTrace(seen.append)
+    trace.append("engine reply Rxh1+")
+    assert seen == ["engine reply Rxh1+"] and list(trace) == seen
