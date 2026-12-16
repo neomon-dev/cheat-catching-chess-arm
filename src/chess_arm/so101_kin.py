@@ -151,5 +151,33 @@ def inverse(
     return joints, float(np.linalg.norm(position - target)), tilt_deg(axis)
 
 
+def inverse_from(
+    target_m: np.ndarray,
+    seed_rad: tuple[float, float, float, float],
+    *,
+    wrist_roll: float = 0.0,
+) -> tuple[dict[str, float], float, float]:
+    """Top-down IK from one seed: the nearest solution to a known pose.
+
+    Used along a path, seeded with the previous sample, so consecutive
+    samples stay on the same branch and the joints move continuously.
+    Same objective and return value as :func:`inverse`.
+    """
+    target = np.asarray(target_m, dtype=float)
+    down = np.array([0.0, 0.0, -1.0])
+
+    def residual(values: np.ndarray) -> np.ndarray:
+        joints = dict(zip(JOINTS[:4], values))
+        joints["_5"] = wrist_roll
+        position, axis = tool_pose(joints)
+        return np.concatenate([(position - target) * _POSITION_WEIGHT, (axis - down) * _AXIS_WEIGHT])
+
+    fitted = least_squares(residual, np.clip(np.asarray(seed_rad, dtype=float), _LO, _HI), bounds=(_LO, _HI))
+    joints = dict(zip(JOINTS[:4], fitted.x))
+    joints["_5"] = wrist_roll
+    position, axis = tool_pose(joints)
+    return joints, float(np.linalg.norm(position - target)), tilt_deg(axis)
+
+
 def within_tolerance(error_m: float, tilt: float) -> bool:
     return error_m <= _MAX_POSITION_ERROR_M and tilt <= _MAX_TILT_DEG

@@ -264,6 +264,8 @@ def _backend(monkeypatch, **arm_kwargs):
     robot = _Robot(joints)
     backend = CyberwaveRobotBackend(client=_Client(robot), robot=robot, step_s=0.05, encoder_settle_s=0.5)
     backend.park_before_capture = False
+    # The fake clock below drives events in line with the stream.
+    backend.background_assist = False
     arm = _LaggingArm(backend, **arm_kwargs)
     monkeypatch.setattr(backend, "joint_degrees", arm.read)
     monkeypatch.setattr("chess_arm.robot.time.sleep", arm.tick)

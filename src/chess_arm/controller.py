@@ -76,6 +76,18 @@ class OfflineCell:
     controller: "ClosedLoopController"
 
 
+def _game_over_note(board: chess.Board) -> str | None:
+    """A line saying how the game ended, or None while it goes on."""
+    outcome = board.outcome(claim_draw=False)
+    if outcome is None:
+        return None
+    if outcome.winner is None:
+        why = outcome.termination.name.replace("_", " ").lower()
+        return f"game over: draw ({why}); type reset for a new game"
+    winner = "white" if outcome.winner else "black"
+    return f"game over: checkmate, {winner} wins; type reset for a new game"
+
+
 class _StepTrace(list):
     """A trace list that also reports each line the moment it is added."""
 
@@ -200,6 +212,11 @@ class ClosedLoopController:
         san = self.engine.board.san(move)
         self.engine.push(move)
         trace.append(f"accepted human {san} ({move.uci()})")
+        over = _game_over_note(self.engine.board)
+        if over:
+            # No reply to plan: checkmate or a draw ends the game here.
+            trace.append(over)
+            return True, 0, move.uci(), None
         try:
             reply, trajectory, note = self._select_reply()
         except UnreachableError as exc:
@@ -227,6 +244,9 @@ class ClosedLoopController:
         )
         if ok:
             self.engine.push(reply)
+            over = _game_over_note(self.engine.board)
+            if over:
+                trace.append(over)
         self.metrics.record_engine_move(ok)
         return ok, retries, move.uci(), reply.uci()
 

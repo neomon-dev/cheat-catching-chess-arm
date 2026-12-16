@@ -209,6 +209,33 @@ def solve_ik(
     return dict(solved)
 
 
+def solve_ik_near(
+    x_mm: float,
+    y_mm: float,
+    z_mm: float,
+    seed_deg: dict[str, float],
+    *,
+    wrist_roll_deg: float = 0.0,
+) -> dict[str, float]:
+    """Like :func:`solve_ik`, but the solution nearest ``seed_deg`` (joints "1".."4").
+
+    Seeding from the previous point of a path keeps the arm on one branch,
+    so the joints change smoothly from sample to sample. Falls back to the
+    full multi-seed solve when the single seed does not converge.
+    """
+    from chess_arm.so101_kin import inverse_from
+
+    seed = tuple(math.radians(float(seed_deg.get(name, 0.0))) for name in ("1", "2", "3", "4"))
+    joints_rad, error_m, tilt = inverse_from(
+        (x_mm / 1000.0, y_mm / 1000.0, z_mm / 1000.0),
+        seed,  # type: ignore[arg-type]
+        wrist_roll=math.radians(wrist_roll_deg),
+    )
+    if not _within_tolerance(error_m, tilt):
+        return solve_ik(x_mm, y_mm, z_mm, wrist_roll_deg=wrist_roll_deg)
+    return {sdk_name[1:]: math.degrees(joints_rad[sdk_name]) for sdk_name in _SDK_ARM_JOINTS}
+
+
 def solve_ik_checked(
     x_mm: float,
     y_mm: float,

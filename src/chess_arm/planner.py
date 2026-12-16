@@ -260,11 +260,20 @@ class Planner:
         *,
         ramp_steps: int | None = None,
         max_step_deg: float = MAX_STEP_DEG,
+        motion: "MotionLimits | None" = None,
+        staging_mm: tuple[float, float, float] | None = None,
     ) -> None:
         """``ramp_steps`` fixes the samples per segment (linear, no easing).
 
         Left as ``None`` (the default) each segment is sampled by distance:
         at most ``max_step_deg`` per joint per sample, eased at both ends.
+
+        With ``motion`` the smooth planner in :mod:`chess_arm.motion` is used
+        instead: straight gripper paths, rounded corners, one sample per
+        control tick, and full stops only where the jaws close or open.
+        ``staging_mm`` is a point every such trajectory starts and ends at
+        (beside the board, near the parked pose), so the joint-space moves
+        to and from the parked pose stay short.
         """
         if ramp_steps is not None and ramp_steps < 1:
             raise ValueError("ramp_steps must be at least 1")
@@ -274,6 +283,8 @@ class Planner:
         self.limits = limits or so101_simulation_limits()
         self.ramp_steps = ramp_steps
         self.max_step_deg = max_step_deg
+        self.motion = motion
+        self.staging_mm = staging_mm
 
     def _ramp(self, frames: list[Pose]) -> list[Pose]:
         if self.ramp_steps is not None:
@@ -289,6 +300,8 @@ class Planner:
         description: str,
     ) -> Trajectory:
         frames = self._keyframes(pick_mm, place_mm, description)
+        if self.motion is not None:
+            return Trajectory(frames, self._smooth([(pick_mm, place_mm, description)]), description)
         return Trajectory(frames, self._ramp(frames), description)
 
     def plan_sequence(
@@ -302,7 +315,70 @@ class Planner:
             descriptions.append(description)
         if not frames:
             raise ValueError("plan_sequence needs at least one transfer")
+        if self.motion is not None:
+            return Trajectory(frames, self._smooth(transfers), " ; ".join(descriptions))
         return Trajectory(frames, self._ramp(frames), " ; ".join(descriptions))
+
+    def _smooth(
+        self,
+        transfers: list[tuple[tuple[float, float, float], tuple[float, float, float], str]],
+    ) -> list[Pose]:
+        """One sample per control tick for every transfer, chained without returning to park.
+
+        Per transfer: glide to above the piece and straight down (arm at
+        rest), close the jaws, lift, cross at transit height, lower (at
+        rest), open the jaws, and rise again on the way to the next piece.
+        The corners above the piece and above the drop are rounded, so the
+        only stops are at the piece with the jaws closing or opening.
+        """
+        from chess_arm.motion import PathSolver, Waypoint
+
+        assert self.motion is not None
+        solver = PathSolver(self.geometry.arm_ik_target_mm, self.limits, self.motion)
+        transit = self.geometry.transit_z_mm
+        first_pick = transfers[0][0]
+        start = self.staging_mm or (first_pick[0], first_pick[1], transit)
+        start_joints = solver.solve(*start, None)
+        poses: list[Pose] = [
+            Pose({**start_joints, "6": GRIPPER_OPEN_DEG}, start[0], start[1], start[2], "start")
+        ]
+        seed = start_joints
+        lead: list[Waypoint] = [Waypoint(start[0], start[1], start[2], "start")]
+
+        def emit(samples) -> None:
+            nonlocal seed
+            for sample in samples:
+                x, y, z = sample.point
+                poses.append(Pose(dict(sample.joints), x, y, z, sample.label, sample.event, 0.0, sample.verify))
+            if samples:
+                seed = {n: v for n, v in samples[-1].joints.items() if n != "6"}
+
+        for pick_mm, place_mm, label in transfers:
+            px, py, pz = pick_mm
+            dx, dy, dz = place_mm
+            run = lead + [
+                Waypoint(px, py, transit, f"{label}: approach"),
+                Waypoint(px, py, pz, f"{label}: descend", verify=True),
+            ]
+            emit(solver.run(run, seed, GRIPPER_OPEN_DEG))
+            emit(solver.gripper(poses[-1].joints, (px, py, pz), GRIPPER_OPEN_DEG, GRIPPER_SHUT_DEG, f"{label}: grasp", "grasp"))
+            run = [
+                Waypoint(px, py, pz, f"{label}: grasped"),
+                Waypoint(px, py, transit, f"{label}: lift", event=CARRY_EVENT),
+                Waypoint(dx, dy, transit, f"{label}: carry", event=CARRY_EVENT),
+                Waypoint(dx, dy, dz, f"{label}: lower", verify=True),
+            ]
+            emit(solver.run(run, seed, GRIPPER_SHUT_DEG))
+            emit(solver.gripper(poses[-1].joints, (dx, dy, dz), GRIPPER_SHUT_DEG, GRIPPER_OPEN_DEG, f"{label}: release", "release"))
+            lead = [
+                Waypoint(dx, dy, dz, f"{label}: released"),
+                Waypoint(dx, dy, transit, f"{label}: retreat", event="clear"),
+            ]
+        end = self.staging_mm
+        if end is not None:
+            lead.append(Waypoint(end[0], end[1], end[2], "staging"))
+        emit(solver.run(lead, seed, GRIPPER_OPEN_DEG))
+        return poses
 
     def plan_chess_move(
         self,

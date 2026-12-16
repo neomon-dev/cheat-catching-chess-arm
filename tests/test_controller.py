@@ -209,3 +209,20 @@ def test_too_many_changes_halt_for_a_human():
         cell.robot.relocate(f"{file}2", f"{file}5")
     result = cell.controller.settle_human_turn()
     assert not result.ok and any("halting for a human" in line for line in result.trace)
+
+
+@pytest.mark.parametrize(
+    "fen, frm, to, words",
+    [
+        ("6k1/5ppp/8/8/8/8/8/R3K3 w - - 0 1", "a1", "a8", "checkmate, white wins"),
+        ("7k/8/8/8/8/8/8/K4Q2 w - - 0 1", "f1", "f7", "draw (stalemate)"),
+    ],
+)
+def test_a_human_win_or_stalemate_ends_the_game_without_a_crash(fen, frm, to, words):
+    cell = build_offline_cell(fen, force_backend="minimax", depth=2)
+    cell.robot.relocate(frm, to)
+    result = cell.controller.settle_human_turn()
+    assert result.ok and result.kind == "legal_move"
+    assert result.reply_uci is None
+    assert any(words in line for line in result.trace)
+    assert cell.engine.board.is_game_over()

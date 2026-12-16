@@ -525,8 +525,9 @@ def test_execute_sends_one_batched_message_per_pose_and_paces_them(monkeypatch):
     assert len(batches) == 2 and len(joints.calls) == 2
     assert set(batches[0]["batch"]) == {"_1", "_2", "_3", "_4", "_5", "_6"} or set(batches[0]["batch"]) == {"1", "2", "3", "4", "5", "6"}
     assert all(call["degrees"] is True for call in batches)
-    # One pace step after each message plus the first pose's dwell.
-    assert sleeps.count(0.05) == 2 and 0.2 in sleeps
+    # Paced on a fixed clock (never more than one tick) plus the first pose's dwell.
+    assert 0.2 in sleeps
+    assert all(0.0 <= s <= 0.05 + 1e-6 for s in sleeps if s != 0.2)
 
 
 def test_execute_falls_back_to_per_joint_sets_for_an_sdk_without_the_mapping_form():
@@ -630,3 +631,19 @@ def test_grasp_assist_carries_the_piece_under_the_jaws_without_edit_position():
     assist.settle_recent()
     assert any(c[0] == "edit" and c[1] == "pawn" for c in calls)
     assert not any(c[0] == "edit" and c[1] == "king" for c in calls)
+
+
+def test_carried_piece_follows_the_gripper_height():
+    client = _FakeClient()
+    assist = _assist(client)
+    assist._executor = None  # send teleports in line so the log is in order
+    assist.tip_locator = lambda joints: (joints["x"], joints["y"], joints["z"])
+    assist.on_event("grasp", 34.0, -141.0)
+    assist.on_event("carry", 34.0, -141.0)
+    client.log.clear()
+    assist.follow({"x": 34.0, "y": -160.0, "z": 55.0})
+    assist.follow({"x": 34.0, "y": -190.0, "z": 15.0})
+    zs = [e[4] for e in client.log if e[0] == "teleport"]
+    # Lifted 40 mm while high, then back on the board as the jaws come down.
+    assert zs == [pytest.approx(0.0043 + 0.040), pytest.approx(0.0043)]
+

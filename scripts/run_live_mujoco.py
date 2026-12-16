@@ -64,6 +64,7 @@ from chess_arm.sabotage import (
 from chess_arm.watch import BoardWatcher, StopFlag, sync_tracked_positions
 from chess_arm.kinematics import E4_HOVER_60_MM_DEG, PARKED_POSE_DEG, forward_grasp, solve_ik
 from chess_arm.metrics import TrialMetrics
+from chess_arm.motion import DEFAULT_MOTION
 from chess_arm.planner import GRIPPER_OPEN_DEG, GRIPPER_SHUT_DEG, Planner, TrayState
 from chess_arm.robot import CyberwaveRobotBackend, SimGraspAssist
 from chess_arm.vision import annotate_observation, board_view_clear, scene_homography
@@ -141,12 +142,13 @@ def build_grasp_assist(backend: CyberwaveRobotBackend, scene: dict, geometry) ->
         heights[info["twin_id"]] = PIECE_HEIGHT_M.get(KIND_NAME.get(info.get("kind", "p"), "pawn"), 0.034)
     table = scene.get("table", {})
 
-    def tip_locator(joints_deg: dict[str, float]) -> tuple[float, float] | None:
-        """World (x, y) of the gripper from the measured joints (forward kinematics)."""
+    def tip_locator(joints_deg: dict[str, float]) -> tuple[float, float, float] | None:
+        """World (x, y) and height above the board of the grasp centre (forward kinematics)."""
         if not all(name in joints_deg for name in "12345"):
             return None
-        local_x, local_y, _z = forward_grasp(joints_deg)
-        return geometry.arm_to_world(local_x, local_y)
+        local_x, local_y, z = forward_grasp(joints_deg)
+        x, y = geometry.arm_to_world(local_x, local_y)
+        return (x, y, z)
 
     return SimGraspAssist(
         backend.client,
@@ -160,6 +162,7 @@ def build_grasp_assist(backend: CyberwaveRobotBackend, scene: dict, geometry) ->
         felt_rects_mm=tuple(tuple(float(v) for v in rect) for rect in table.get("felt_rects_mm", ())),
         hold_bay_mm=tuple(table.get("hold_bay_mm", (350.0, 150.0))),
         tip_locator=tip_locator,
+        grip_height_mm=geometry.grasp_z_mm,
     )
 
 
@@ -442,6 +445,23 @@ def run_demo_sequence(controller: ClosedLoopController, assist: SimGraspAssist, 
     return results
 
 
+def staging_point(geometry) -> tuple[float, float, float] | None:
+    """Where every arm move starts and ends: above the parked gripper, at transit height.
+
+    The parked pose is beside the board with the gripper tilted. Moving
+    between it and this point is a short joint-space glide; everything
+    from here on is a straight, level gripper path, so the arm no longer
+    swings up in a big arc on its way out to the board.
+    """
+    x_mm, y_mm = geometry.arm_to_world(*forward_grasp(PARKED_POSE_DEG)[:2])
+    point = (x_mm, y_mm, geometry.transit_z_mm)
+    try:
+        solve_ik(*geometry.arm_ik_target_mm(*point))
+    except Exception:
+        return None
+    return point
+
+
 def _setup_live_session(backend: CyberwaveRobotBackend, scene: dict):
     geometry = geometry_from_scene(scene)
     # Measured from a real MuJoCo frame, see config/scene_config.json.
@@ -458,7 +478,7 @@ def _setup_live_session(backend: CyberwaveRobotBackend, scene: dict):
         trays.stock("white", "p")
     engine = ChessEngine(scene.get("start_fen"), depth=8)
     metrics = TrialMetrics()
-    planner = Planner(geometry, limits)
+    planner = Planner(geometry, limits, motion=DEFAULT_MOTION, staging_mm=staging_point(geometry))
     controller = ClosedLoopController(
         engine, backend, planner, trays, homography, metrics,
         on_step=lambda line: print(f"  {to_ascii(line)}", flush=True),
